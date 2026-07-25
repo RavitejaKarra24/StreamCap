@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.streamcap.app</string>
+	<key>CFBundleName</key>
+	<string>StreamCap</string>
+	<key>CFBundleDisplayName</key>
+	<string>StreamCap</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleExecutable</key>
+	<string>StreamCap</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.video</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSCameraUsageDescription</key>
+	<string>StreamCap shows your camera in a movable tile for streaming-style recordings.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>StreamCap records your microphone so you can narrate over screen captures.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>StreamCap captures system audio so app sounds, videos, and music can be included in recordings.</string>
+	<key>NSScreenCaptureDescription</key>
+	<string>StreamCap records your Mac screen and system audio for tutorials and streaming-style videos.</string>
+</dict>
+</plist>

@@ -1,0 +1,14 @@
+.build/
+.swiftpm/
+*.app
+DerivedData/
+.DS_Store
+*.xcuserstate
+clang-cache/
+swiftpm-cache/
+Movies/
+recordings/
+# Signing / local secrets
+**/keychain-password
+**/*CodeSigning.keychain
+**/*.p12

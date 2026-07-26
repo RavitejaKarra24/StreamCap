@@ -33,7 +33,9 @@ stop_installed_app() {
   /usr/bin/pkill -x "$executable" 2>/dev/null || true
 
   for _ in {1..20}; do
-    /usr/bin/pgrep -x "$executable" >/dev/null 2>&1 || return
+    if ! /usr/bin/pgrep -x "$executable" >/dev/null 2>&1; then
+      return 0
+    fi
     /bin/sleep 0.1
   done
 
@@ -130,6 +132,8 @@ if [[ "$INSTALL" == "1" ]]; then
   verify_bundle "$DEST"
 
   /usr/bin/xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
+  # Notify Finder that the existing bundle's resources changed during an update.
+  /usr/bin/touch "$DEST"
 
   echo ""
   echo "Installed and verified: $DEST"

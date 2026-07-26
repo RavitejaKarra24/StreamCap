@@ -103,6 +103,36 @@ enum RecordingState: Equatable {
     }
 }
 
+enum AudioMeterSource: Sendable {
+    case system
+    case microphone
+    case preflightMicrophone
+}
+
+struct AudioLevelSample: Equatable, Sendable {
+    var rms: Float
+    var peak: Float
+
+    static let silent = AudioLevelSample(rms: 0, peak: 0)
+
+    func applying(gain: Double) -> AudioLevelSample {
+        let multiplier = Float(max(gain, 0))
+        return AudioLevelSample(
+            rms: min(rms * multiplier, 1),
+            peak: min(peak * multiplier, 1)
+        )
+    }
+}
+
+enum AudioSignalHealth: Equatable {
+    case inactive
+    case listening
+    case healthy
+    case silent
+    case clipping
+    case unavailable
+}
+
 struct DisplayChoice: Identifiable, Hashable {
     let id: CGDirectDisplayID
     let name: String

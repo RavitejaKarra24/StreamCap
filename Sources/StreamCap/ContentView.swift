@@ -25,6 +25,7 @@ struct ContentView: View {
                     }
                     audioCard
                     optionsCard
+                    preflightCard
                     recordSection
                     footerStatus
                 }
@@ -41,7 +42,7 @@ struct ContentView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await app.permissions.refresh() }
+            Task { await app.refreshPreflight() }
         }
     }
 
@@ -283,6 +284,8 @@ struct ContentView: View {
                 title: "System audio",
                 icon: "speaker.wave.2.fill",
                 value: $app.systemGain,
+                level: app.systemAudioLevel,
+                health: app.systemAudioHealth,
                 tint: .cyan,
                 enabled: $app.capturesSystemAudio
             )
@@ -291,11 +294,19 @@ struct ContentView: View {
                 title: "Microphone",
                 icon: "mic.fill",
                 value: $app.micGain,
+                level: app.microphoneLevel,
+                health: app.microphoneHealth,
                 tint: .pink,
                 enabled: .constant(true)
             )
 
-            Text("Levels are independent. Set either to 0 to mute that source. Changes apply live while recording.")
+            if app.mixedAudioIsClipping {
+                Label("Combined audio is clipping. Lower one or both gains.", systemImage: "waveform.badge.exclamationmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.red)
+            }
+
+            Text("Meters show the recorded signal after gain. Set either source to 0 to mute it; changes apply live.")
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.45))
         }
@@ -359,6 +370,46 @@ struct ContentView: View {
         .cardStyle()
     }
 
+    private var preflightCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                sectionLabel("Preflight")
+                Spacer()
+                Label(preflightSummaryTitle, systemImage: preflightSummaryIcon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(preflightSummaryColor)
+            }
+
+            PreflightRow(
+                icon: "display",
+                title: "Screen",
+                detail: screenPreflightDetail,
+                state: screenPreflightState
+            )
+            PreflightRow(
+                icon: "mic.fill",
+                title: "Microphone",
+                detail: microphonePreflightDetail,
+                state: microphonePreflightState
+            )
+            if app.mode == .streaming {
+                PreflightRow(
+                    icon: "video.fill",
+                    title: "Camera",
+                    detail: cameraPreflightDetail,
+                    state: cameraPreflightState
+                )
+            }
+            PreflightRow(
+                icon: "internaldrive.fill",
+                title: "Storage",
+                detail: app.diskSpaceLabel,
+                state: storagePreflightState
+            )
+        }
+        .cardStyle()
+    }
+
     private var recordSection: some View {
         VStack(spacing: 12) {
             Button {
@@ -386,7 +437,8 @@ struct ContentView: View {
                 .shadow(color: recordShadow, radius: 16, y: 6)
             }
             .buttonStyle(.plain)
-            .disabled(app.recordingState == .starting || app.recordingState == .stopping)
+            .disabled(recordButtonDisabled)
+            .opacity(recordButtonDisabled ? 0.55 : 1)
             .keyboardShortcut(.space, modifiers: [])
         }
     }
@@ -411,6 +463,118 @@ struct ContentView: View {
             }
         }
         .padding(.bottom, 8)
+    }
+
+    private var preflightSummaryTitle: String {
+        if app.mixedAudioIsClipping
+            || app.microphoneHealth == .clipping
+            || app.systemAudioHealth == .clipping
+        {
+            return "Audio clipping"
+        }
+        if storagePreflightState == .checking || microphonePreflightState == .checking {
+            return "Checking…"
+        }
+        if !app.canStartRecording
+            || screenPreflightState == .error
+            || (app.mode == .streaming && cameraPreflightState == .error)
+        {
+            return "Setup needed"
+        }
+        if storagePreflightState == .warning { return "Low storage" }
+        if microphonePreflightState == .muted { return "Mic muted" }
+        if microphonePreflightState == .warning || microphonePreflightState == .error {
+            return "Check audio"
+        }
+        if app.recordingState == .recording,
+           app.capturesSystemAudio,
+           app.systemAudioHealth == .silent
+        {
+            return "Check audio"
+        }
+        return "Ready"
+    }
+
+    private var preflightSummaryIcon: String {
+        switch preflightSummaryTitle {
+        case "Ready": return "checkmark.circle.fill"
+        case "Checking…": return "ellipsis.circle.fill"
+        default: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var preflightSummaryColor: Color {
+        switch preflightSummaryTitle {
+        case "Ready": return .green
+        case "Checking…": return .cyan
+        case "Audio clipping": return .red
+        default: return .orange
+        }
+    }
+
+    private var screenPreflightState: PreflightIndicator {
+        guard app.permissions.screenGranted else { return .error }
+        return app.selectedDisplay == nil ? .error : .ready
+    }
+
+    private var screenPreflightDetail: String {
+        guard app.permissions.screenGranted else { return "Screen recording permission required" }
+        return app.selectedDisplay.map { "\($0.name) ready" } ?? "No display available"
+    }
+
+    private var microphonePreflightState: PreflightIndicator {
+        guard app.permissions.microphoneGranted, app.selectedMic != nil else { return .error }
+        switch app.microphoneHealth {
+        case .healthy: return .ready
+        case .listening: return .checking
+        case .inactive: return .muted
+        case .silent: return .warning
+        case .clipping: return .error
+        case .unavailable: return .error
+        }
+    }
+
+    private var microphonePreflightDetail: String {
+        guard app.permissions.microphoneGranted else { return "Microphone permission required" }
+        guard let mic = app.selectedMic else { return "Selected microphone is unavailable" }
+        if let error = app.preflightMicError { return error }
+        switch app.microphoneHealth {
+        case .inactive: return "\(mic.name) is muted"
+        case .listening: return "Listening to \(mic.name)…"
+        case .healthy: return "\(mic.name) · signal detected"
+        case .silent: return "\(mic.name) · no signal detected"
+        case .clipping: return "\(mic.name) · input is clipping"
+        case .unavailable: return "\(mic.name) · no input received"
+        }
+    }
+
+    private var cameraPreflightState: PreflightIndicator {
+        guard app.permissions.cameraGranted, app.selectedCamera != nil else { return .error }
+        return app.cameraManager.errorMessage == nil ? .ready : .error
+    }
+
+    private var cameraPreflightDetail: String {
+        guard app.permissions.cameraGranted else { return "Camera permission required" }
+        guard let camera = app.selectedCamera else { return "No camera available" }
+        return app.cameraManager.errorMessage ?? "\(camera.name) ready"
+    }
+
+    private var storagePreflightState: PreflightIndicator {
+        guard let bytes = app.availableDiskBytes else { return .checking }
+        if bytes < app.minimumRequiredDiskBytes { return .error }
+        if bytes < max(app.minimumRequiredDiskBytes * 3, 5_000_000_000) { return .warning }
+        return .ready
+    }
+
+    private var recordButtonDisabled: Bool {
+        switch app.recordingState {
+        case .starting, .stopping:
+            return true
+        case .idle, .failed:
+            return !app.canStartRecording
+        case .recording:
+            return false
+        }
     }
 
     private var recordButtonTitle: String {
@@ -576,19 +740,80 @@ private struct PermissionRow: View {
     }
 }
 
+private enum PreflightIndicator {
+    case ready
+    case checking
+    case warning
+    case error
+    case muted
+
+    var color: Color {
+        switch self {
+        case .ready: return .green
+        case .checking: return .cyan
+        case .warning: return .orange
+        case .error: return .red
+        case .muted: return .secondary
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .ready: return "checkmark.circle.fill"
+        case .checking: return "ellipsis.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .error: return "xmark.circle.fill"
+        case .muted: return "speaker.slash.circle.fill"
+        }
+    }
+}
+
+private struct PreflightRow: View {
+    let icon: String
+    let title: String
+    let detail: String
+    let state: PreflightIndicator
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(.white.opacity(0.7))
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                Text(detail)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.48))
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            Image(systemName: state.symbol)
+                .foregroundStyle(state.color)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct GainSlider: View {
     let title: String
     let icon: String
     @Binding var value: Double
+    let level: AudioLevelSample
+    let health: AudioSignalHealth
     let tint: Color
     @Binding var enabled: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: 8) {
                 Label(title, systemImage: icon)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.9))
+                Text(healthLabel)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(healthColor)
                 Spacer()
                 Text(percentLabel)
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -598,28 +823,99 @@ private struct GainSlider: View {
                         .toggleStyle(.switch)
                         .labelsHidden()
                         .scaleEffect(0.8)
+                        .accessibilityLabel("Capture system audio")
                 }
             }
             Slider(value: $value, in: 0...1.5, step: 0.01)
                 .tint(tint)
                 .disabled(title == "System audio" && !enabled)
                 .opacity(title == "System audio" && !enabled ? 0.4 : 1)
-            // Simple level rail
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.06))
-                    Capsule()
-                        .fill(tint.opacity(0.75))
-                        .frame(width: max(4, geo.size.width * CGFloat(min(value / 1.5, 1))))
-                }
-            }
-            .frame(height: 4)
+                .accessibilityLabel("\(title) gain")
+                .accessibilityValue(percentLabel)
+            AudioMeter(level: level, isEnabled: meterEnabled)
         }
+    }
+
+    private var meterEnabled: Bool {
+        enabled && value > 0.001 && health != .inactive
     }
 
     private var percentLabel: String {
         if title == "System audio" && !enabled { return "Off" }
         return "\(Int((value * 100).rounded()))%"
+    }
+
+    private var healthLabel: String {
+        if title == "System audio", !enabled { return "Off" }
+        switch health {
+        case .inactive: return title == "System audio" ? "During recording" : "Muted"
+        case .listening: return "Listening"
+        case .healthy: return "Signal"
+        case .silent: return "No signal"
+        case .clipping: return "Clipping"
+        case .unavailable: return "Unavailable"
+        }
+    }
+
+    private var healthColor: Color {
+        switch health {
+        case .healthy: return .green
+        case .listening: return .cyan
+        case .silent: return .orange
+        case .clipping, .unavailable: return .red
+        case .inactive: return .secondary
+        }
+    }
+}
+
+private struct AudioMeter: View {
+    let level: AudioLevelSample
+    let isEnabled: Bool
+
+    var body: some View {
+        GeometryReader { geometry in
+            let rmsX = geometry.size.width * meterPosition(level.rms)
+            let peakX = geometry.size.width * meterPosition(level.peak)
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.07))
+                LinearGradient(
+                    stops: [
+                        .init(color: .green, location: 0),
+                        .init(color: .green, location: 0.72),
+                        .init(color: .yellow, location: 0.86),
+                        .init(color: .red, location: 1),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .mask(alignment: .leading) {
+                    Capsule().frame(width: isEnabled ? rmsX : 0)
+                }
+                if isEnabled, peakX > 1 {
+                    Capsule()
+                        .fill(level.peak >= 0.98 ? Color.red : Color.white.opacity(0.9))
+                        .frame(width: 2)
+                        .offset(x: min(peakX, geometry.size.width - 2))
+                }
+            }
+        }
+        .frame(height: 7)
+        .animation(.linear(duration: 0.06), value: level)
+        .accessibilityElement()
+        .accessibilityLabel("Live audio level")
+        .accessibilityValue(accessibilityLevel)
+    }
+
+    private func meterPosition(_ amplitude: Float) -> CGFloat {
+        guard amplitude > 0.000_1 else { return 0 }
+        let decibels = 20 * log10(Double(amplitude))
+        return CGFloat(min(max((decibels + 60) / 60, 0), 1))
+    }
+
+    private var accessibilityLevel: String {
+        guard isEnabled else { return "Inactive" }
+        let decibels = 20 * log10(Double(max(level.peak, 0.000_1)))
+        return "\(Int(decibels.rounded())) decibels"
     }
 }
 

@@ -64,6 +64,8 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     private var micOnlyTimer: DispatchSourceTimer?
     private var audioFramesWritten: Int64 = 0
     private var audioSampleCount: Int64 = 0
+    private var lastSystemLevelEmission: TimeInterval = 0
+    private var lastMixClippingEmission: TimeInterval = 0
 
     private let audioSampleRate: Double = 48_000
     private let audioChannels = 2
@@ -76,6 +78,8 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     var onError: ((Error) -> Void)?
     var onStarted: (() -> Void)?
     var onStopped: ((URL?) -> Void)?
+    var onAudioLevel: (@Sendable (AudioMeterSource, AudioLevelSample) -> Void)?
+    var onMixedAudioClipping: (@Sendable () -> Void)?
 
     /// Last successfully opened mic display name (for UI status).
     private(set) var activeMicName: String = ""
@@ -88,12 +92,16 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         systemGain = max(0, config.systemGain)
         micGain = max(0, config.micGain)
         capturesSystemAudio = config.capturesSystemAudio
-        wantsMic = config.micGain > 0.001
+        // Keep the selected mic open even when gain starts at zero so live gain
+        // changes can unmute it during the recording.
+        wantsMic = config.selectedMicID != nil
         micCapture.gain = 1
         sessionStarted = false
         firstSampleTime = nil
         audioFramesWritten = 0
         audioSampleCount = 0
+        lastSystemLevelEmission = 0
+        lastMixClippingEmission = 0
         stopMicOnlyTimer()
         micRing.reset()
         compositeCamera = config.compositeCamera
@@ -144,6 +152,9 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         try prepareWriter(url: config.outputURL, width: width, height: height, fps: config.fps)
 
         activeMicName = ""
+        micCapture.onLevel = { [weak self] sample in
+            self?.onAudioLevel?(.microphone, sample)
+        }
         if wantsMic {
             do {
                 try micCapture.start(deviceID: config.selectedMicID)
@@ -159,11 +170,24 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         }
 
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-        if config.capturesSystemAudio {
-            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        do {
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+            if config.capturesSystemAudio {
+                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+            }
+            try await stream.startCapture()
+        } catch {
+            micCapture.stop()
+            try? await stream.stopCapture()
+            syncQueue.sync {
+                self.writer?.cancelWriting()
+                if let outputURL = self.outputURL {
+                    try? FileManager.default.removeItem(at: outputURL)
+                }
+                self.clearWriter()
+            }
+            throw error
         }
-        try await stream.startCapture()
         self.stream = stream
         isRecording = true
 
@@ -362,6 +386,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             NSLog("StreamCap: failed to decode system audio buffer")
             return
         }
+        emitSystemLevelIfNeeded(samples: system)
 
         // Pull matching mic frames (already 48 kHz mono).
         var mic = [Float](repeating: 0, count: frameCount)
@@ -381,12 +406,18 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         }
 
         var mixed = [Float](repeating: 0, count: frameCount * ch)
+        var mixClipped = false
         for f in 0..<frameCount {
             let m = mic[f] * mGain
             for c in 0..<ch {
                 let idx = f * ch + c
-                mixed[idx] = clampAudio(system[idx] * sGain + m)
+                let combined = system[idx] * sGain + m
+                mixClipped = mixClipped || abs(combined) > 1
+                mixed[idx] = clampAudio(combined)
             }
+        }
+        if mixClipped {
+            emitMixClippingIfNeeded()
         }
 
         guard let out = makeFloatSampleBuffer(
@@ -398,6 +429,29 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         ) else { return }
 
         appendAudioSample(out, frames: frameCount)
+    }
+
+    private func emitMixClippingIfNeeded() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastMixClippingEmission >= 0.2 else { return }
+        lastMixClippingEmission = now
+        onMixedAudioClipping?()
+    }
+
+    private func emitSystemLevelIfNeeded(samples: [Float]) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastSystemLevelEmission >= 0.05, !samples.isEmpty else { return }
+        lastSystemLevelEmission = now
+
+        var sumOfSquares: Float = 0
+        var peak: Float = 0
+        for sample in samples {
+            let amplitude = abs(sample)
+            sumOfSquares += amplitude * amplitude
+            peak = max(peak, amplitude)
+        }
+        let rms = sqrt(sumOfSquares / Float(samples.count))
+        onAudioLevel?(.system, AudioLevelSample(rms: rms, peak: peak))
     }
 
     // MARK: - Mic-only timer

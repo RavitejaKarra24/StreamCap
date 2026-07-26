@@ -28,11 +28,13 @@ final class MicCapture: NSObject, @unchecked Sendable {
     static let targetSampleRate: Double = 48_000
 
     var gain: Float = 1.0
+    var onLevel: (@Sendable (AudioLevelSample) -> Void)?
     private(set) var sampleRate: Double = MicCapture.targetSampleRate
     private(set) var didReceiveAudio = false
     private(set) var activeDeviceName: String = ""
     /// Restored when capture stops so we don't leave AirPods as the system default forever.
     private var previousDefaultInput: AudioDeviceID?
+    private var lastLevelEmission: TimeInterval = 0
 
     init(ring: PCMRingBuffer) {
         self.ring = ring
@@ -73,7 +75,7 @@ final class MicCapture: NSObject, @unchecked Sendable {
         return result
     }
 
-    func start(deviceID: String?) throws {
+    func start(deviceID: String?, restoreDefaultInputAfterStart: Bool = false) throws {
         lock.lock()
         defer { lock.unlock() }
         guard !isRunning else { return }
@@ -105,6 +107,7 @@ final class MicCapture: NSObject, @unchecked Sendable {
         } else if let def = AVCaptureDevice.default(for: .audio) {
             captureDevice = def
         } else {
+            restoreDefaultInput()
             throw NSError(
                 domain: "StreamCap.Mic",
                 code: 2,
@@ -119,9 +122,17 @@ final class MicCapture: NSObject, @unchecked Sendable {
         for input in session.inputs { session.removeInput(input) }
         for output in session.outputs { session.removeOutput(output) }
 
-        let input = try AVCaptureDeviceInput(device: captureDevice)
+        let input: AVCaptureDeviceInput
+        do {
+            input = try AVCaptureDeviceInput(device: captureDevice)
+        } catch {
+            session.commitConfiguration()
+            restoreDefaultInput()
+            throw error
+        }
         guard session.canAddInput(input) else {
             session.commitConfiguration()
+            restoreDefaultInput()
             throw NSError(
                 domain: "StreamCap.Mic",
                 code: 3,
@@ -135,6 +146,10 @@ final class MicCapture: NSObject, @unchecked Sendable {
         audioOutput.setSampleBufferDelegate(self, queue: sampleQueue)
         guard session.canAddOutput(audioOutput) else {
             session.commitConfiguration()
+            session.beginConfiguration()
+            session.removeInput(input)
+            session.commitConfiguration()
+            restoreDefaultInput()
             throw NSError(
                 domain: "StreamCap.Mic",
                 code: 4,
@@ -153,6 +168,12 @@ final class MicCapture: NSObject, @unchecked Sendable {
 
         session.startRunning()
         isRunning = true
+        if restoreDefaultInputAfterStart {
+            // The AVCaptureDeviceInput remains bound to the chosen device. Restore
+            // the user's system-wide default so idle metering does not reroute
+            // microphone input in other apps.
+            restoreDefaultInput()
+        }
 
         NSLog(
             "StreamCap: mic AVCapture started device='%@' id=%@ bt=%d running=%d",
@@ -166,7 +187,6 @@ final class MicCapture: NSObject, @unchecked Sendable {
     func stop() {
         lock.lock()
         defer { lock.unlock() }
-        guard isRunning else { return }
         audioOutput.setSampleBufferDelegate(nil, queue: nil)
         if session.isRunning {
             session.stopRunning()
@@ -182,6 +202,10 @@ final class MicCapture: NSObject, @unchecked Sendable {
         activeDeviceName = ""
         ring.reset()
 
+        restoreDefaultInput()
+    }
+
+    private func restoreDefaultInput() {
         if let previous = previousDefaultInput {
             Self.setDefaultInputDevice(previous)
             previousDefaultInput = nil
@@ -208,6 +232,8 @@ extension MicCapture: AVCaptureAudioDataOutputSampleBufferDelegate {
         let src = data[0]
         let g = gain
 
+        emitLevelIfNeeded(samples: src, count: frames)
+
         if abs(g - 1) < 0.0001 {
             ring.write(src, count: frames)
         } else {
@@ -231,6 +257,22 @@ extension MicCapture: AVCaptureAudioDataOutputSampleBufferDelegate {
                 pcm.format.channelCount
             )
         }
+    }
+
+    private func emitLevelIfNeeded(samples: UnsafePointer<Float>, count: Int) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastLevelEmission >= 0.05 else { return }
+        lastLevelEmission = now
+
+        var sumOfSquares: Float = 0
+        var peak: Float = 0
+        for index in 0..<count {
+            let amplitude = abs(samples[index])
+            sumOfSquares += amplitude * amplitude
+            peak = max(peak, amplitude)
+        }
+        let rms = sqrt(sumOfSquares / Float(max(count, 1)))
+        onLevel?(AudioLevelSample(rms: rms, peak: peak))
     }
 }
 

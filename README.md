@@ -12,6 +12,7 @@ Built with **SwiftUI + ScreenCaptureKit + AVFoundation** — the right stack for
 | **Stream + Cam** | Same, plus a floating camera tile you can drag anywhere |
 
 - Independent **System audio** and **Microphone** gain sliders (live while recording)
+- Live dB meters, silence/clipping warnings, and preflight checks for sources and disk space
 - Camera tile shapes: **Circle / Rounded / Square**, resizable, mirror toggle
 - Control UI excluded from the recording; camera is **software-composited** as a clean tile
 - Hardware-friendly **H.264** MP4 output via `AVAssetWriter`
@@ -69,10 +70,11 @@ open .build/debug/StreamCap.app
 1. Pick **Screen** or **Stream + Cam**.
 2. Allow permissions when asked (**once** on the installed app).
 3. Choose display / mic / camera.
-4. Set system + mic levels.
-5. In Stream mode, drag the floating tile where you want it.
-6. Hit **Start** (or press **Space**).
-7. Stop when done — file lands in `~/Movies/StreamCap`.
+4. Speak into the selected mic and confirm the preflight meter detects a signal.
+5. Set system + mic levels.
+6. In Stream mode, drag the floating tile where you want it.
+7. Hit **Start** (or press **Space**).
+8. Stop when done — file lands in `~/Movies/StreamCap`.
 
 ## Architecture
 
@@ -83,7 +85,8 @@ Sources/StreamCap/
   AppState.swift              Orchestration
   ScreenRecorder.swift        ScreenCaptureKit + AVAssetWriter + audio mix
   FrameCompositor.swift       Software camera PiP into frames
-  MicCapture.swift            Mic → 48 kHz mono ring buffer
+  MicCapture.swift            Mic → 48 kHz mono ring buffer + level samples
+  PreflightMicMonitor.swift   Idle microphone confidence monitor
   PCMRingBuffer.swift         Thread-safe float ring
   CameraManager.swift         AVCaptureSession + latest frame
   CameraOverlayWindow.swift   Floating preview / positioner

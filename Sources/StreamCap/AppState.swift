@@ -14,6 +14,14 @@ final class AppState: ObservableObject {
     @Published var statusMessage: String?
     @Published var errorMessage: String?
 
+    @Published private(set) var microphoneLevel = AudioLevelSample.silent
+    @Published private(set) var systemAudioLevel = AudioLevelSample.silent
+    @Published private(set) var microphoneHealth: AudioSignalHealth = .listening
+    @Published private(set) var systemAudioHealth: AudioSignalHealth = .inactive
+    @Published private(set) var mixedAudioIsClipping = false
+    @Published private(set) var preflightMicError: String?
+    @Published private(set) var availableDiskBytes: Int64?
+
     @Published var displays: [DisplayChoice] = []
     @Published var selectedDisplayID: CGDirectDisplayID?
     @Published var cameras: [CameraChoice] = []
@@ -35,20 +43,84 @@ final class AppState: ObservableObject {
     let cameraManager = CameraManager()
     let overlay = CameraOverlayController()
     private let recorder = ScreenRecorder()
+    private lazy var preflightMicMonitor = PreflightMicMonitor(
+        onLevel: { [weak self] sample in
+            Task { @MainActor in self?.receiveAudioLevel(.preflightMicrophone, sample: sample) }
+        },
+        onError: { [weak self] error in
+            Task { @MainActor in
+                self?.preflightMicError = error.localizedDescription
+                self?.microphoneHealth = .unavailable
+            }
+        }
+    )
 
     private var timer: Timer?
+    private var meterTimer: Timer?
     private var recordStartedAt: Date?
+    private var microphoneMonitorStartedAt: Date?
+    private var systemMonitorStartedAt: Date?
+    private var lastMicrophoneSampleAt: Date?
+    private var lastSystemSampleAt: Date?
+    private var lastMicrophoneSignalAt: Date?
+    private var lastSystemSignalAt: Date?
+    private var microphoneSignalDetectedSinceStart = false
+    private var microphoneClippingUntil: Date?
+    private var systemClippingUntil: Date?
+    private var mixedAudioClippingUntil: Date?
+    private var lastDiskRefreshAt: Date?
     private var cancellables = Set<AnyCancellable>()
 
     var selectedDisplay: DisplayChoice? {
         displays.first(where: { $0.id == selectedDisplayID }) ?? displays.first
     }
 
-    var canRecord: Bool {
+    var selectedMic: MicChoice? {
+        guard let selectedMicID else { return nil }
+        return mics.first(where: { $0.id == selectedMicID })
+    }
+
+    var selectedCamera: CameraChoice? {
+        guard let selectedDeviceID = cameraManager.selectedDeviceID else { return nil }
+        return cameras.first(where: { $0.id == selectedDeviceID })
+    }
+
+    var minimumRequiredDiskBytes: Int64 {
+        guard let display = selectedDisplay else { return 1_000_000_000 }
+        let output = captureQuality.outputSize(nativeWidth: display.width, nativeHeight: display.height)
+        let videoBitsPerSecond = Int64(output.width) * Int64(output.height) * 6
+        let audioBitsPerSecond: Int64 = 192_000
+        let fiveMinutes = ((videoBitsPerSecond + audioBitsPerSecond) / 8) * 300
+        return max(fiveMinutes, 1_000_000_000)
+    }
+
+    var hasEnoughDiskSpace: Bool {
+        availableDiskBytes.map { $0 >= minimumRequiredDiskBytes } ?? false
+    }
+
+    var diskSpaceLabel: String {
+        guard let availableDiskBytes else { return "Checking available space…" }
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useGB, .useMB]
+        formatter.countStyle = .file
+        return "\(formatter.string(fromByteCount: availableDiskBytes)) available"
+    }
+
+    var canStartRecording: Bool {
         permissions.screenGranted
             && permissions.microphoneGranted
             && selectedDisplay != nil
-            && !recordingState.isActive
+            && selectedMic != nil
+            && (mode == .screenOnly || (
+                permissions.cameraGranted
+                    && selectedCamera != nil
+                    && cameraManager.errorMessage == nil
+            ))
+            && hasEnoughDiskSpace
+    }
+
+    var canRecord: Bool {
+        canStartRecording && !recordingState.isActive
     }
 
     var outputDirectory: URL {
@@ -65,6 +137,10 @@ final class AppState: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         cameraManager.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        permissions.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -85,7 +161,20 @@ final class AppState: ObservableObject {
                     self.recordingState = .failed(message)
                     self.stopTimer()
                     _ = await self.recorder.stop()
+                    self.restartPreflightMicMonitoring()
                 }
+            }
+        }
+        recorder.onAudioLevel = { [weak self] source, sample in
+            Task { @MainActor in
+                self?.receiveAudioLevel(source, sample: sample)
+            }
+        }
+        recorder.onMixedAudioClipping = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.mixedAudioClippingUntil = Date().addingTimeInterval(2)
+                self.mixedAudioIsClipping = true
             }
         }
 
@@ -117,6 +206,34 @@ final class AppState: ObservableObject {
                 self?.handleModeChange(mode)
             }
             .store(in: &cancellables)
+
+        $selectedMicID
+            .removeDuplicates()
+            .debounce(for: .milliseconds(150), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.restartPreflightMicMonitoring()
+            }
+            .store(in: &cancellables)
+
+        let deviceChanges = Publishers.Merge(
+            NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification),
+            NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)
+        )
+        deviceChanges
+            .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { await self?.refreshDevices() }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { await self?.refreshDevices() }
+            }
+            .store(in: &cancellables)
+
+        startMeterTimer()
     }
 
     func bootstrap() async {
@@ -126,7 +243,16 @@ final class AppState: ObservableObject {
             await permissions.request(.camera)
         }
         await refreshDevices()
+        refreshDiskCapacity()
+        restartPreflightMicMonitoring()
         handleModeChange(mode)
+    }
+
+    func refreshPreflight() async {
+        await permissions.refresh()
+        await refreshDevices()
+        refreshDiskCapacity()
+        restartPreflightMicMonitoring()
     }
 
     func refreshDevices() async {
@@ -147,6 +273,7 @@ final class AppState: ObservableObject {
         if selectedMicID == nil {
             selectedMicID = mics.first?.id
         }
+        restartPreflightMicMonitoring()
     }
 
     func handleModeChange(_ mode: CaptureMode) {
@@ -194,13 +321,30 @@ final class AppState: ObservableObject {
         errorMessage = nil
         statusMessage = nil
         await permissions.refresh()
+        refreshDiskCapacity()
 
         guard permissions.screenGranted else {
             errorMessage = "Screen & System Audio permission is required."
             return
         }
+        guard permissions.microphoneGranted else {
+            errorMessage = "Microphone permission is required."
+            return
+        }
         guard let display = selectedDisplay else {
             errorMessage = "Select a display to capture."
+            return
+        }
+        guard selectedMic != nil else {
+            errorMessage = "Select an available microphone."
+            return
+        }
+        guard hasEnoughDiskSpace else {
+            let formatter = ByteCountFormatter()
+            formatter.allowedUnits = [.useGB, .useMB]
+            formatter.countStyle = .file
+            let required = formatter.string(fromByteCount: minimumRequiredDiskBytes)
+            errorMessage = "At least \(required) of free disk space is required for this quality."
             return
         }
 
@@ -210,6 +354,10 @@ final class AppState: ObservableObject {
             }
             guard permissions.cameraGranted else {
                 errorMessage = "Camera permission is required for Stream + Cam mode."
+                return
+            }
+            guard selectedCamera != nil else {
+                errorMessage = "Select an available camera."
                 return
             }
             cameraManager.start()
@@ -225,6 +373,18 @@ final class AppState: ObservableObject {
         }
 
         recordingState = .starting
+        await preflightMicMonitor.stopAndWait()
+        microphoneLevel = .silent
+        systemAudioLevel = .silent
+        microphoneMonitorStartedAt = Date()
+        systemMonitorStartedAt = capturesSystemAudio ? Date() : nil
+        lastMicrophoneSampleAt = nil
+        lastSystemSampleAt = nil
+        lastMicrophoneSignalAt = nil
+        lastSystemSignalAt = nil
+        microphoneSignalDetectedSinceStart = false
+        mixedAudioClippingUntil = nil
+        mixedAudioIsClipping = false
 
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
@@ -276,6 +436,7 @@ final class AppState: ObservableObject {
             recordingState = .failed(error.localizedDescription)
             errorMessage = error.localizedDescription
             stopTimer()
+            restartPreflightMicMonitoring()
         }
     }
 
@@ -285,6 +446,12 @@ final class AppState: ObservableObject {
         let url = await recorder.stop()
         stopTimer()
         recordingState = .idle
+        systemAudioLevel = .silent
+        systemAudioHealth = .inactive
+        mixedAudioClippingUntil = nil
+        mixedAudioIsClipping = false
+        restartPreflightMicMonitoring()
+        refreshDiskCapacity()
         if let url {
             lastOutputURL = url
             statusMessage = "Saved \(url.lastPathComponent)"
@@ -319,5 +486,143 @@ final class AppState: ObservableObject {
         timer?.invalidate()
         timer = nil
         recordStartedAt = nil
+    }
+
+    private func restartPreflightMicMonitoring() {
+        guard !recordingState.isActive else { return }
+        guard permissions.microphoneGranted, selectedMic != nil else {
+            microphoneLevel = .silent
+            microphoneHealth = .unavailable
+            preflightMicMonitor.requestStop()
+            return
+        }
+
+        preflightMicError = nil
+        microphoneLevel = .silent
+        microphoneHealth = .listening
+        microphoneMonitorStartedAt = Date()
+        lastMicrophoneSampleAt = nil
+        lastMicrophoneSignalAt = nil
+        microphoneSignalDetectedSinceStart = false
+        microphoneClippingUntil = nil
+        preflightMicMonitor.start(deviceID: selectedMicID)
+    }
+
+    private func receiveAudioLevel(_ source: AudioMeterSource, sample: AudioLevelSample) {
+        let now = Date()
+        switch source {
+        case .preflightMicrophone:
+            guard !recordingState.isActive else { return }
+            updateMicrophoneLevel(sample, at: now)
+        case .microphone:
+            guard recordingState.isActive else { return }
+            updateMicrophoneLevel(sample, at: now)
+        case .system:
+            let adjusted = sample.applying(gain: systemGain)
+            systemAudioLevel = adjusted
+            lastSystemSampleAt = now
+            if adjusted.rms >= 0.003 || adjusted.peak >= 0.01 {
+                lastSystemSignalAt = now
+            }
+            if adjusted.peak >= 0.98 {
+                systemClippingUntil = now.addingTimeInterval(2)
+            }
+        }
+        updateAudioHealth(at: now)
+    }
+
+    private func updateMicrophoneLevel(_ sample: AudioLevelSample, at now: Date) {
+        let adjusted = sample.applying(gain: micGain)
+        microphoneLevel = adjusted
+        lastMicrophoneSampleAt = now
+        preflightMicError = nil
+        if adjusted.rms >= 0.003 || adjusted.peak >= 0.01 {
+            lastMicrophoneSignalAt = now
+            microphoneSignalDetectedSinceStart = true
+        }
+        if adjusted.peak >= 0.98 {
+            microphoneClippingUntil = now.addingTimeInterval(2)
+        }
+    }
+
+    private func startMeterTimer() {
+        meterTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let now = Date()
+                self.updateAudioHealth(at: now)
+                if self.lastDiskRefreshAt.map({ now.timeIntervalSince($0) >= 10 }) ?? true {
+                    self.refreshDiskCapacity()
+                }
+            }
+        }
+        meterTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func updateAudioHealth(at now: Date) {
+        mixedAudioIsClipping = mixedAudioClippingUntil.map { $0 > now } ?? false
+        if lastMicrophoneSampleAt.map({ now.timeIntervalSince($0) > 0.35 }) ?? false {
+            microphoneLevel = .silent
+        }
+        if lastSystemSampleAt.map({ now.timeIntervalSince($0) > 0.35 }) ?? false {
+            systemAudioLevel = .silent
+        }
+
+        if micGain <= 0.001 {
+            microphoneHealth = .inactive
+        } else if !permissions.microphoneGranted || selectedMic == nil || preflightMicError != nil {
+            microphoneHealth = .unavailable
+        } else if microphoneClippingUntil.map({ $0 > now }) == true {
+            microphoneHealth = .clipping
+        } else if let started = microphoneMonitorStartedAt, now.timeIntervalSince(started) < 2 {
+            microphoneHealth = .listening
+        } else if lastMicrophoneSampleAt.map({ now.timeIntervalSince($0) > 1.5 }) ?? true {
+            microphoneHealth = .unavailable
+        } else if recordingState == .recording,
+                  lastMicrophoneSignalAt.map({ now.timeIntervalSince($0) > 8 }) ?? true
+        {
+            microphoneHealth = .silent
+        } else if !recordingState.isActive, !microphoneSignalDetectedSinceStart {
+            microphoneHealth = .silent
+        } else {
+            microphoneHealth = .healthy
+        }
+
+        if !capturesSystemAudio || systemGain <= 0.001 || recordingState != .recording {
+            systemAudioHealth = .inactive
+        } else if systemClippingUntil.map({ $0 > now }) == true {
+            systemAudioHealth = .clipping
+        } else if let started = systemMonitorStartedAt, now.timeIntervalSince(started) < 3 {
+            systemAudioHealth = .listening
+        } else if lastSystemSignalAt.map({ now.timeIntervalSince($0) > 6 }) ?? true {
+            systemAudioHealth = .silent
+        } else {
+            systemAudioHealth = .healthy
+        }
+    }
+
+    private func refreshDiskCapacity() {
+        let moviesDirectory = outputDirectory.deletingLastPathComponent()
+        let volumeURL = FileManager.default.fileExists(atPath: moviesDirectory.path)
+            ? moviesDirectory
+            : URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        do {
+            let values = try volumeURL.resourceValues(forKeys: [
+                .volumeAvailableCapacityForImportantUsageKey,
+                .volumeAvailableCapacityKey,
+            ])
+            if let capacity = values.volumeAvailableCapacityForImportantUsage {
+                availableDiskBytes = capacity
+            } else if let capacity = values.volumeAvailableCapacity {
+                availableDiskBytes = Int64(capacity)
+            } else {
+                availableDiskBytes = nil
+            }
+        } catch {
+            availableDiskBytes = nil
+        }
+        lastDiskRefreshAt = Date()
     }
 }

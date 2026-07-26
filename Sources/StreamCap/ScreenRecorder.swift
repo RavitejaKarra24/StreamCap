@@ -10,6 +10,7 @@ struct RecorderConfiguration: @unchecked Sendable {
     var includeWindowIDs: Set<CGWindowID>
     var capturesSystemAudio: Bool
     var fps: Int
+    var quality: CaptureQuality
     var showsCursor: Bool
     var systemGain: Float
     var micGain: Float
@@ -107,8 +108,18 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         let excludeWindows = content.windows.filter { config.excludeWindowIDs.contains(CGWindowID($0.windowID)) }
         let filter = SCContentFilter(display: display, excludingWindows: excludeWindows)
 
-        let width = display.width
-        let height = display.height
+        let native = DisplayEnumerator.nativePixelSize(for: display)
+        let output = config.quality.outputSize(nativeWidth: native.width, nativeHeight: native.height)
+        let width = output.width
+        let height = output.height
+        NSLog(
+            "StreamCap: capture quality=%@ native=%dx%d output=%dx%d",
+            config.quality.rawValue,
+            native.width,
+            native.height,
+            width,
+            height
+        )
 
         let streamConfig = SCStreamConfiguration()
         streamConfig.width = width
@@ -119,7 +130,8 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         streamConfig.colorSpaceName = CGColorSpace.sRGB
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
         if #available(macOS 14.0, *) {
-            streamConfig.captureResolution = .automatic
+            // Prefer the highest source when scaling down ourselves via width/height.
+            streamConfig.captureResolution = .best
         }
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(config.fps, 15)))
         streamConfig.capturesAudio = config.capturesSystemAudio
@@ -668,20 +680,57 @@ enum DisplayEnumerator {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         return content.displays.enumerated().map { index, display in
             let name: String
-            if #available(macOS 14.0, *), let ns = NSScreen.screens.first(where: {
-                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID
-            }) {
+            if #available(macOS 14.0, *), let ns = matchingScreen(for: display) {
                 name = ns.localizedName
             } else {
                 name = "Display \(index + 1)"
             }
+            let pixels = nativePixelSize(for: display)
             return DisplayChoice(
                 id: display.displayID,
                 name: name,
-                width: display.width,
-                height: display.height,
+                width: pixels.width,
+                height: pixels.height,
                 scDisplay: display
             )
         }
+    }
+
+    /// Best-effort native pixel dimensions (handles Retina / scaled modes).
+    static func nativePixelSize(for display: SCDisplay) -> (width: Int, height: Int) {
+        let scW = max(display.width, 2)
+        let scH = max(display.height, 2)
+
+        // Prefer NSScreen backing-scale × point frame when it reports a larger pixel grid.
+        if let screen = matchingScreen(for: display) {
+            let scale = screen.backingScaleFactor
+            let scaledW = Int((display.frame.width * scale).rounded())
+            let scaledH = Int((display.frame.height * scale).rounded())
+            if scaledW >= scW, scaledH >= scH {
+                return (scaledW, scaledH)
+            }
+            // Some APIs invert which is larger — take the max area.
+            if scaledW * scaledH > scW * scH {
+                return (max(scaledW, 2), max(scaledH, 2))
+            }
+        }
+
+        // Fallback: if frame points look like a half-res report, try ×2.
+        let pointW = max(Int(display.frame.width.rounded()), 1)
+        let pointH = max(Int(display.frame.height.rounded()), 1)
+        if scW == pointW, scH == pointH, let screen = matchingScreen(for: display) {
+            let scale = max(screen.backingScaleFactor, 1)
+            return (
+                max(Int((CGFloat(scW) * scale).rounded()), 2),
+                max(Int((CGFloat(scH) * scale).rounded()), 2)
+            )
+        }
+        return (scW, scH)
+    }
+
+    private static func matchingScreen(for display: SCDisplay) -> NSScreen? {
+        NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID
+        })
     }
 }

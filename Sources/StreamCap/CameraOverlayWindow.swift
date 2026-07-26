@@ -10,11 +10,13 @@ final class CameraOverlayController: ObservableObject {
     @Published var shape: CameraShape = .circle
     @Published var tileSize: CGFloat = 220
     @Published var mirror = true
+    /// Camera width/height ratio used for Rectangle shape.
+    @Published var aspectRatio: CGFloat = 16.0 / 9.0
 
     private var panel: CameraTilePanel?
     private weak var cameraManager: CameraManager?
     /// Latest geometry readable from the video queue without hopping to MainActor.
-    nonisolated(unsafe) private let geometry = TileGeometryBox()
+    private let geometry = TileGeometryBox()
 
     func attach(cameraManager: CameraManager) {
         self.cameraManager = cameraManager
@@ -25,6 +27,9 @@ final class CameraOverlayController: ObservableObject {
         if panel == nil {
             panel = CameraTilePanel()
             positionDefault()
+        }
+        if cameraManager.aspectRatio > 0.1 {
+            aspectRatio = cameraManager.aspectRatio
         }
         applyChrome()
         panel?.orderFrontRegardless()
@@ -42,6 +47,9 @@ final class CameraOverlayController: ObservableObject {
 
     func sync() {
         guard isVisible else { return }
+        if let cameraManager, cameraManager.aspectRatio > 0.1 {
+            aspectRatio = cameraManager.aspectRatio
+        }
         applyChrome()
         if let cameraManager {
             panel?.bind(session: cameraManager.session)
@@ -62,20 +70,43 @@ final class CameraOverlayController: ObservableObject {
         geometry.layout(displayOrigin: displayOrigin, displayPointSize: displayPointSize)
     }
 
+    private func tilePixelSize() -> CGSize {
+        CameraShape.tileSize(for: shape, longEdge: tileSize, aspectRatio: aspectRatio)
+    }
+
     private func positionDefault() {
         guard let panel, let screen = NSScreen.main else { return }
-        let side = tileSize
+        let size = tilePixelSize()
         let visible = screen.visibleFrame
-        panel.setFrameOrigin(NSPoint(x: visible.maxX - side - 28, y: visible.minY + 28))
+        panel.setFrameOrigin(NSPoint(x: visible.maxX - size.width - 28, y: visible.minY + 28))
     }
 
     private func applyChrome() {
         guard let panel else { return }
-        panel.configure(shape: shape, size: tileSize, mirror: mirror)
+        let size = tilePixelSize()
+        panel.configure(shape: shape, size: size, mirror: mirror)
         panel.onFrameChanged = { [geometry] frame in
-            geometry.update(frame: frame, shape: self.shape, mirror: self.mirror, size: self.tileSize)
+            geometry.update(frame: frame, shape: self.shape, mirror: self.mirror, size: size)
         }
-        geometry.update(frame: panel.frame, shape: shape, mirror: mirror, size: tileSize)
+        geometry.update(frame: panel.frame, shape: shape, mirror: mirror, size: size)
+    }
+}
+
+extension CameraShape {
+    /// `longEdge` is the size slider value (width for landscape rectangle, side for squares/circle).
+    static func tileSize(for shape: CameraShape, longEdge: CGFloat, aspectRatio: CGFloat) -> CGSize {
+        let edge = max(longEdge, 80)
+        guard shape == .rectangle else {
+            return CGSize(width: edge, height: edge)
+        }
+        let ratio = max(aspectRatio, 0.2)
+        // Treat slider as width for typical landscape cameras.
+        if ratio >= 1 {
+            return CGSize(width: edge, height: edge / ratio)
+        } else {
+            // Portrait camera: slider controls height.
+            return CGSize(width: edge * ratio, height: edge)
+        }
     }
 }
 
@@ -85,9 +116,9 @@ final class TileGeometryBox: @unchecked Sendable {
     private var frame: CGRect = .zero
     private var shape: CameraShape = .circle
     private var mirror = true
-    private var size: CGFloat = 220
+    private var size: CGSize = CGSize(width: 220, height: 220)
 
-    func update(frame: CGRect, shape: CameraShape, mirror: Bool, size: CGFloat) {
+    func update(frame: CGRect, shape: CameraShape, mirror: Bool, size: CGSize) {
         lock.lock()
         self.frame = frame
         self.shape = shape
@@ -106,11 +137,14 @@ final class TileGeometryBox: @unchecked Sendable {
         let f = frame
         let s = shape
         let m = mirror
-        let side = f.width > 1 ? f.width : size
+        let sz: CGSize = {
+            if f.width > 1, f.height > 1 { return f.size }
+            return size
+        }()
         lock.unlock()
         return FrameCompositor.TileLayout(
             shape: s,
-            sizeInPoints: side,
+            sizeInPoints: sz,
             originInPoints: CGPoint(x: f.minX - displayOrigin.x, y: f.minY - displayOrigin.y),
             mirror: m,
             displayPointSize: displayPointSize
@@ -127,7 +161,7 @@ final class CameraTilePanel: NSPanel {
     private let handleLayer = CAShapeLayer()
 
     private var shape: CameraShape = .circle
-    private var tileSize: CGFloat = 220
+    private var tileSize: CGSize = CGSize(width: 220, height: 220)
     private var mirror = true
     var onFrameChanged: ((CGRect) -> Void)?
 
@@ -155,7 +189,6 @@ final class CameraTilePanel: NSPanel {
         titlebarAppearsTransparent = true
         isMovableByWindowBackground = true
         appearance = NSAppearance(named: .darkAqua)
-        // Critical: no opaque backing store fill.
         ignoresMouseEvents = false
 
         rootView.wantsLayer = true
@@ -182,15 +215,14 @@ final class CameraTilePanel: NSPanel {
         previewHost.previewLayer.session = session
     }
 
-    func configure(shape: CameraShape, size: CGFloat, mirror: Bool) {
+    func configure(shape: CameraShape, size: CGSize, mirror: Bool) {
         self.shape = shape
         self.tileSize = size
         self.mirror = mirror
 
-        let frame = NSRect(origin: self.frame.origin, size: NSSize(width: size, height: size))
+        let frame = NSRect(origin: self.frame.origin, size: size)
         setFrame(frame, display: true)
 
-        // Ensure the window itself never paints.
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -203,14 +235,13 @@ final class CameraTilePanel: NSPanel {
     }
 
     private func layoutTile() {
-        let bounds = NSRect(origin: .zero, size: NSSize(width: tileSize, height: tileSize))
+        let bounds = NSRect(origin: .zero, size: tileSize)
         rootView.frame = bounds
         previewHost.frame = bounds
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        // Hard clip: only the shape is visible. Nothing square can show.
         let maskPath = shapePath(in: bounds.insetBy(dx: 0.5, dy: 0.5))
         let mask = CAShapeLayer()
         mask.frame = bounds
@@ -219,9 +250,9 @@ final class CameraTilePanel: NSPanel {
         rootView.layer?.masksToBounds = true
 
         previewHost.previewLayer.frame = bounds
-        previewHost.previewLayer.videoGravity = .resizeAspectFill
+        // Rectangle keeps full frame (aspect-fit). Others fill the shape.
+        previewHost.previewLayer.videoGravity = shape == .rectangle ? .resizeAspect : .resizeAspectFill
         previewHost.previewLayer.masksToBounds = true
-        // Mirror via affine transform on the preview layer.
         if mirror {
             previewHost.previewLayer.setAffineTransform(CGAffineTransform(scaleX: -1, y: 1))
         } else {
@@ -234,10 +265,9 @@ final class CameraTilePanel: NSPanel {
         borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.6).cgColor
         borderLayer.lineWidth = 2.5
 
-        // Drag handle near top of circle.
         let handleWidth: CGFloat = 34
         let handleHeight: CGFloat = 3
-        let handleY: CGFloat = shape == .circle ? bounds.height * 0.78 : bounds.height - 16
+        let handleY: CGFloat = shape == .circle ? bounds.height * 0.78 : bounds.height - 14
         let handleRect = CGRect(
             x: (bounds.width - handleWidth) / 2,
             y: handleY,
@@ -257,6 +287,9 @@ final class CameraTilePanel: NSPanel {
             return CGPath(roundedRect: rect, cornerWidth: 28, cornerHeight: 28, transform: nil)
         case .square:
             return CGPath(roundedRect: rect, cornerWidth: 8, cornerHeight: 8, transform: nil)
+        case .rectangle:
+            let r = min(16, min(rect.width, rect.height) * 0.08)
+            return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
         }
     }
 
@@ -275,13 +308,11 @@ final class CameraTilePanel: NSPanel {
 final class PassthroughView: NSView {
     override var isOpaque: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? {
-        // Only accept hits inside the masked circle (approximate with bounds; mask clips drawing).
         guard bounds.contains(point) else { return nil }
         return self
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        // Intentionally empty — no fill.
         NSColor.clear.setFill()
         dirtyRect.fill()
     }

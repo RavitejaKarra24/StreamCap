@@ -243,17 +243,23 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
 
+            if app.cameraShape == .rectangle {
+                Text("Rectangle keeps the camera’s native aspect ratio (\(aspectLabel)).")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Size")
+                    Text(app.cameraShape == .rectangle ? "Width" : "Size")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.white.opacity(0.7))
                     Spacer()
-                    Text("\(Int(app.tileSize)) px")
+                    Text(tileSizeLabel)
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.5))
                 }
-                Slider(value: $app.tileSize, in: 140...360, step: 10)
+                Slider(value: $app.tileSize, in: 140...480, step: 10)
                     .tint(.cyan)
             }
 
@@ -299,6 +305,30 @@ struct ContentView: View {
     private var optionsCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             sectionLabel("Options")
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Capture quality")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.7))
+                Picker("Capture quality", selection: $app.captureQuality) {
+                    ForEach(CaptureQuality.allCases) { quality in
+                        Text(qualityLabel(quality)).tag(quality)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.06))
+                )
+                Text(qualityFootnote)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.4))
+            }
+
             HStack {
                 Text("Frame rate")
                     .foregroundStyle(.white.opacity(0.8))
@@ -449,6 +479,39 @@ struct ContentView: View {
         let m = total / 60
         let s = total % 60
         return String(format: "%02d:%02d", m, s)
+    }
+
+    private var aspectLabel: String {
+        let r = app.cameraManager.aspectRatio
+        if abs(r - 16.0 / 9.0) < 0.05 { return "16:9" }
+        if abs(r - 4.0 / 3.0) < 0.05 { return "4:3" }
+        if abs(r - 1.0) < 0.05 { return "1:1" }
+        return String(format: "%.2f:1", r)
+    }
+
+    private var tileSizeLabel: String {
+        let size = CameraShape.tileSize(
+            for: app.cameraShape,
+            longEdge: CGFloat(app.tileSize),
+            aspectRatio: app.cameraManager.aspectRatio
+        )
+        return "\(Int(size.width))×\(Int(size.height))"
+    }
+
+    private func qualityLabel(_ quality: CaptureQuality) -> String {
+        guard let display = app.selectedDisplay else {
+            return "\(quality.rawValue) · \(quality.detail)"
+        }
+        let out = quality.outputSize(nativeWidth: display.width, nativeHeight: display.height)
+        return "\(quality.rawValue) · \(out.width)×\(out.height)"
+    }
+
+    private var qualityFootnote: String {
+        guard let display = app.selectedDisplay else {
+            return app.captureQuality.detail
+        }
+        let out = app.captureQuality.outputSize(nativeWidth: display.width, nativeHeight: display.height)
+        return "Source display \(display.width)×\(display.height) → record \(out.width)×\(out.height). \(app.captureQuality.detail)."
     }
 }
 

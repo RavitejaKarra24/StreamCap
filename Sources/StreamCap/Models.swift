@@ -21,8 +21,69 @@ enum CameraShape: String, CaseIterable, Identifiable, Sendable {
     case circle = "Circle"
     case rounded = "Rounded"
     case square = "Square"
+    /// Keeps the camera's native aspect ratio (e.g. 16:9).
+    case rectangle = "Rectangle"
 
     var id: String { rawValue }
+
+    var isSquareBounds: Bool {
+        self != .rectangle
+    }
+}
+
+/// Output resolution for screen capture (source is always scaled from the display).
+enum CaptureQuality: String, CaseIterable, Identifiable, Sendable {
+    case native = "Native"
+    case ultra = "1440p"
+    case high = "1080p"
+    case medium = "720p"
+    case low = "540p"
+
+    var id: String { rawValue }
+
+    var detail: String {
+        switch self {
+        case .native: return "Full display pixels"
+        case .ultra: return "Max 2560 on long edge"
+        case .high: return "Max 1920 on long edge"
+        case .medium: return "Max 1280 on long edge"
+        case .low: return "Max 960 on long edge"
+        }
+    }
+
+    /// Long-edge pixel cap. `nil` = use native display pixels.
+    var maxLongEdge: Int? {
+        switch self {
+        case .native: return nil
+        case .ultra: return 2560
+        case .high: return 1920
+        case .medium: return 1280
+        case .low: return 960
+        }
+    }
+
+    /// Scale native pixel size down so the long edge ≤ cap (even dimensions for H.264).
+    func outputSize(nativeWidth: Int, nativeHeight: Int) -> (width: Int, height: Int) {
+        let nw = max(nativeWidth, 2)
+        let nh = max(nativeHeight, 2)
+        guard let cap = maxLongEdge else {
+            return (even(nw), even(nh))
+        }
+        let longEdge = max(nw, nh)
+        if longEdge <= cap {
+            return (even(nw), even(nh))
+        }
+        let scale = Double(cap) / Double(longEdge)
+        return (
+            even(Int((Double(nw) * scale).rounded())),
+            even(Int((Double(nh) * scale).rounded()))
+        )
+    }
+
+    private func even(_ v: Int) -> Int {
+        let x = max(v, 2)
+        return x - (x % 2)
+    }
 }
 
 enum RecordingState: Equatable {

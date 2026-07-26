@@ -10,6 +10,8 @@ final class CameraManager: NSObject, ObservableObject {
     @MainActor @Published var selectedDeviceID: String?
     @MainActor @Published private(set) var isRunning = false
     @MainActor @Published var errorMessage: String?
+    /// width / height of the active camera stream (defaults to 16:9 until first frame).
+    @MainActor @Published private(set) var aspectRatio: CGFloat = 16.0 / 9.0
 
     let session = AVCaptureSession()
     private var videoInput: AVCaptureDeviceInput?
@@ -20,6 +22,13 @@ final class CameraManager: NSObject, ObservableObject {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let frameLock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
+    private var lockedAspect: CGFloat = 16.0 / 9.0
+
+    /// Thread-safe aspect for overlay/compositor.
+    nonisolated var currentAspectRatio: CGFloat {
+        frameLock.lock(); defer { frameLock.unlock() }
+        return lockedAspect
+    }
 
     @MainActor
     func refreshDevices() {
@@ -70,6 +79,17 @@ final class CameraManager: NSObject, ObservableObject {
                 }
                 self.session.addInput(input)
                 self.videoInput = input
+
+                // Prefer a high landscape format close to 16:9 when available.
+                Self.configurePreferredFormat(for: device)
+                let dims = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+                if dims.width > 0, dims.height > 0 {
+                    let ratio = CGFloat(dims.width) / CGFloat(dims.height)
+                    self.frameLock.lock()
+                    self.lockedAspect = ratio
+                    self.frameLock.unlock()
+                    DispatchQueue.main.async { self.aspectRatio = ratio }
+                }
 
                 self.videoOutput.alwaysDiscardsLateVideoFrames = true
                 self.videoOutput.videoSettings = [
@@ -138,6 +158,31 @@ final class CameraManager: NSObject, ObservableObject {
         defer { frameLock.unlock() }
         return latestPixelBuffer
     }
+
+    private static func configurePreferredFormat(for device: AVCaptureDevice) {
+        // Pick the highest-res landscape format ≤ 1920 on the long edge for a clean PiP source.
+        let candidates = device.formats.filter { format in
+            let d = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return d.width >= d.height && d.width <= 1920
+        }
+        let best = candidates.max { a, b in
+            let da = CMVideoFormatDescriptionGetDimensions(a.formatDescription)
+            let db = CMVideoFormatDescriptionGetDimensions(b.formatDescription)
+            return da.width * da.height < db.width * db.height
+        }
+        guard let best else { return }
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = best
+            if device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= 30 }) {
+                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+            }
+            device.unlockForConfiguration()
+        } catch {
+            NSLog("StreamCap: camera format configure failed \(error.localizedDescription)")
+        }
+    }
 }
 
 extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -147,8 +192,20 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         from connection: AVCaptureConnection
     ) {
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let w = CVPixelBufferGetWidth(pb)
+        let h = CVPixelBufferGetHeight(pb)
         frameLock.lock()
         latestPixelBuffer = pb
-        frameLock.unlock()
+        if w > 0, h > 0 {
+            let ratio = CGFloat(w) / CGFloat(h)
+            let changed = abs(ratio - lockedAspect) > 0.01
+            lockedAspect = ratio
+            frameLock.unlock()
+            if changed {
+                DispatchQueue.main.async { self.aspectRatio = ratio }
+            }
+        } else {
+            frameLock.unlock()
+        }
     }
 }

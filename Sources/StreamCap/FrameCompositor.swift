@@ -13,8 +13,8 @@ enum FrameCompositor {
 
     struct TileLayout: Sendable {
         var shape: CameraShape
-        /// Tile side length in **display points**.
-        var sizeInPoints: CGFloat
+        /// Tile size in **display points** (width × height; may be non-square for Rectangle).
+        var sizeInPoints: CGSize
         /// Bottom-left of the tile in **display points** (AppKit / NSScreen space).
         var originInPoints: CGPoint
         var mirror: Bool
@@ -27,7 +27,10 @@ enum FrameCompositor {
         camera: CVPixelBuffer?,
         layout: TileLayout?
     ) -> CVPixelBuffer {
-        guard let camera, let layout, layout.sizeInPoints > 1 else { return screen }
+        guard let camera, let layout,
+              layout.sizeInPoints.width > 1,
+              layout.sizeInPoints.height > 1
+        else { return screen }
 
         let screenW = CVPixelBufferGetWidth(screen)
         let screenH = CVPixelBufferGetHeight(screen)
@@ -36,13 +39,13 @@ enum FrameCompositor {
         // CIImage from CVPixelBuffer uses bottom-left origin — same as AppKit.
         let sx = CGFloat(screenW) / max(layout.displayPointSize.width, 1)
         let sy = CGFloat(screenH) / max(layout.displayPointSize.height, 1)
-        let tileSide = layout.sizeInPoints * ((sx + sy) * 0.5)
+        let scale = (sx + sy) * 0.5
 
         let tileRect = CGRect(
             x: layout.originInPoints.x * sx,
             y: layout.originInPoints.y * sy,
-            width: tileSide,
-            height: tileSide
+            width: layout.sizeInPoints.width * scale,
+            height: layout.sizeInPoints.height * scale
         ).integral.intersection(CGRect(x: 0, y: 0, width: screenW, height: screenH))
 
         guard tileRect.width > 2, tileRect.height > 2 else { return screen }
@@ -53,8 +56,13 @@ enum FrameCompositor {
         let camExtent = cam.extent
         guard camExtent.width > 1, camExtent.height > 1 else { return screen }
 
-        // Aspect-fill.
-        let fillScale = max(tileRect.width / camExtent.width, tileRect.height / camExtent.height)
+        // Rectangle keeps native ratio: aspect-fit. Other shapes: aspect-fill then crop.
+        let fillScale: CGFloat
+        if layout.shape == .rectangle {
+            fillScale = min(tileRect.width / camExtent.width, tileRect.height / camExtent.height)
+        } else {
+            fillScale = max(tileRect.width / camExtent.width, tileRect.height / camExtent.height)
+        }
         cam = cam.transformed(by: CGAffineTransform(scaleX: fillScale, y: fillScale))
 
         if layout.mirror {
@@ -66,22 +74,28 @@ enum FrameCompositor {
             )
         }
 
-        // Center crop to tile, then translate into place.
+        // Center into the tile rect.
         let e = cam.extent
-        let crop = CGRect(
-            x: e.midX - tileRect.width / 2,
-            y: e.midY - tileRect.height / 2,
-            width: tileRect.width,
-            height: tileRect.height
-        )
-        cam = cam
-            .cropped(to: crop)
-            .transformed(by: CGAffineTransform(
-                translationX: tileRect.minX - crop.minX,
-                y: tileRect.minY - crop.minY
-            ))
+        if layout.shape == .rectangle {
+            // Fit centered; letterbox area stays transparent (screen shows through).
+            let dx = tileRect.midX - e.midX
+            let dy = tileRect.midY - e.midY
+            cam = cam.transformed(by: CGAffineTransform(translationX: dx, y: dy))
+        } else {
+            let crop = CGRect(
+                x: e.midX - tileRect.width / 2,
+                y: e.midY - tileRect.height / 2,
+                width: tileRect.width,
+                height: tileRect.height
+            )
+            cam = cam
+                .cropped(to: crop)
+                .transformed(by: CGAffineTransform(
+                    translationX: tileRect.minX - crop.minX,
+                    y: tileRect.minY - crop.minY
+                ))
+        }
 
-        // White mask for the chosen shape, in full-frame coordinates.
         let mask = makeShapeMask(shape: layout.shape, tileRect: tileRect, frameSize: CGSize(width: screenW, height: screenH))
         let masked = cam.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: CIImage.empty().cropped(to: screenImage.extent),
@@ -125,7 +139,7 @@ enum FrameCompositor {
     }
 
     private static func makeRing(shape: CameraShape, tileRect: CGRect, frameSize: CGSize) -> CIImage {
-        let line = max(2.0, tileRect.width * 0.012)
+        let line = max(2.0, min(tileRect.width, tileRect.height) * 0.012)
         let inset = tileRect.insetBy(dx: line / 2, dy: line / 2)
         return render(frameSize: frameSize) { ctx in
             ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.85).cgColor)
@@ -144,6 +158,9 @@ enum FrameCompositor {
             return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
         case .square:
             return CGPath(roundedRect: rect, cornerWidth: 8, cornerHeight: 8, transform: nil)
+        case .rectangle:
+            let r = min(16, min(rect.width, rect.height) * 0.08)
+            return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
         }
     }
 

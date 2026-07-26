@@ -25,6 +25,7 @@ final class AppState: ObservableObject {
     @Published var capturesSystemAudio = true
     @Published var showsCursor = true
     @Published var fps: Int = 30
+    @Published var captureQuality: CaptureQuality = .native
 
     @Published var cameraShape: CameraShape = .circle
     @Published var tileSize: Double = 220
@@ -97,11 +98,16 @@ final class AppState: ObservableObject {
             .store(in: &cancellables)
 
         Publishers.CombineLatest3($cameraShape, $tileSize, $mirrorCamera)
-            .sink { [weak self] shape, size, mirror in
+            .combineLatest(cameraManager.$aspectRatio)
+            .sink { [weak self] shapeSizeMirror, aspect in
                 guard let self else { return }
+                let (shape, size, mirror) = shapeSizeMirror
                 self.overlay.shape = shape
                 self.overlay.tileSize = CGFloat(size)
                 self.overlay.mirror = mirror
+                if aspect > 0.1 {
+                    self.overlay.aspectRatio = aspect
+                }
                 self.overlay.sync()
             }
             .store(in: &cancellables)
@@ -153,6 +159,9 @@ final class AppState: ObservableObject {
             overlay.shape = cameraShape
             overlay.tileSize = CGFloat(tileSize)
             overlay.mirror = mirrorCamera
+            if cameraManager.aspectRatio > 0.1 {
+                overlay.aspectRatio = cameraManager.aspectRatio
+            }
             if permissions.cameraGranted {
                 cameraManager.start()
                 overlay.show()
@@ -207,6 +216,9 @@ final class AppState: ObservableObject {
             overlay.shape = cameraShape
             overlay.tileSize = CGFloat(tileSize)
             overlay.mirror = mirrorCamera
+            if cameraManager.aspectRatio > 0.1 {
+                overlay.aspectRatio = cameraManager.aspectRatio
+            }
             overlay.show()
             // Give the camera a moment to produce a first frame before recording.
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -238,6 +250,7 @@ final class AppState: ObservableObject {
             includeWindowIDs: [],
             capturesSystemAudio: capturesSystemAudio,
             fps: fps,
+            quality: captureQuality,
             showsCursor: showsCursor,
             systemGain: Float(systemGain),
             micGain: Float(micGain),

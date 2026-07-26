@@ -9,16 +9,11 @@ import SwiftUI
 final class AppState: ObservableObject {
     @Published var mode: CaptureMode = .streaming
     @Published var recordingState: RecordingState = .idle
-    @Published var elapsed: TimeInterval = 0
     @Published var lastOutputURL: URL?
     @Published var statusMessage: String?
     @Published var errorMessage: String?
 
-    @Published private(set) var microphoneLevel = AudioLevelSample.silent
-    @Published private(set) var systemAudioLevel = AudioLevelSample.silent
-    @Published private(set) var microphoneHealth: AudioSignalHealth = .listening
-    @Published private(set) var systemAudioHealth: AudioSignalHealth = .inactive
-    @Published private(set) var mixedAudioIsClipping = false
+    let telemetry = RecordingTelemetry()
     @Published private(set) var preflightMicError: String?
     @Published private(set) var availableDiskBytes: Int64?
 
@@ -32,8 +27,9 @@ final class AppState: ObservableObject {
     @Published var micGain: Double = 1.0
     @Published var capturesSystemAudio = true
     @Published var showsCursor = true
-    @Published var fps: Int = 30
-    @Published var captureQuality: CaptureQuality = .native
+    @Published var fps: Int = 24
+    @Published var captureQuality: CaptureQuality = .high
+    @Published var countdownDuration: CountdownDuration = .threeSeconds
 
     @Published var cameraShape: CameraShape = .circle
     @Published var tileSize: Double = 220
@@ -42,6 +38,7 @@ final class AppState: ObservableObject {
     let permissions = PermissionMonitor()
     let cameraManager = CameraManager()
     let overlay = CameraOverlayController()
+    private let countdownOverlay = CountdownOverlayController()
     private let recorder = ScreenRecorder()
     private lazy var preflightMicMonitor = PreflightMicMonitor(
         onLevel: { [weak self] sample in
@@ -50,20 +47,23 @@ final class AppState: ObservableObject {
         onError: { [weak self] error in
             Task { @MainActor in
                 self?.preflightMicError = error.localizedDescription
-                self?.microphoneHealth = .unavailable
+                self?.telemetry.microphoneHealth = .unavailable
             }
         }
     )
 
     private var timer: Timer?
     private var meterTimer: Timer?
-    private var recordStartedAt: Date?
+    private var countdownTask: Task<Void, Never>?
+    private var activeSegmentStartedAt: TimeInterval?
+    private var elapsedBeforeActiveSegment: TimeInterval = 0
     private var microphoneMonitorStartedAt: Date?
     private var systemMonitorStartedAt: Date?
     private var lastMicrophoneSampleAt: Date?
     private var lastSystemSampleAt: Date?
     private var lastMicrophoneSignalAt: Date?
     private var lastSystemSignalAt: Date?
+    private var lastMeterPublicationAt: Date?
     private var microphoneSignalDetectedSinceStart = false
     private var microphoneClippingUntil: Date?
     private var systemClippingUntil: Date?
@@ -130,6 +130,12 @@ final class AppState: ObservableObject {
     }
 
     init() {
+        if let savedCountdown = UserDefaults.standard.object(forKey: "countdownDuration") as? Int,
+           let duration = CountdownDuration(rawValue: savedCountdown)
+        {
+            countdownDuration = duration
+        }
+
         overlay.attach(cameraManager: cameraManager)
         // Bubble nested observable changes into the control panel UI.
         overlay.objectWillChange
@@ -174,7 +180,7 @@ final class AppState: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.mixedAudioClippingUntil = Date().addingTimeInterval(2)
-                self.mixedAudioIsClipping = true
+                self.telemetry.mixedAudioIsClipping = true
             }
         }
 
@@ -230,6 +236,20 @@ final class AppState: ObservableObject {
             .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 Task { await self?.refreshDevices() }
+            }
+            .store(in: &cancellables)
+
+        $countdownDuration
+            .dropFirst()
+            .sink { duration in
+                UserDefaults.standard.set(duration.rawValue, forKey: "countdownDuration")
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in
+                self?.countdownTask?.cancel()
+                self?.countdownOverlay.hide()
             }
             .store(in: &cancellables)
 
@@ -309,34 +329,109 @@ final class AppState: ObservableObject {
     func toggleRecording() {
         switch recordingState {
         case .idle, .failed:
-            Task { await startRecording() }
-        case .recording:
+            beginRecording()
+        case .countingDown:
+            cancelCountdown()
+        case .recording, .paused:
             Task { await stopRecording() }
         case .starting, .stopping:
             break
         }
     }
 
+    func togglePause() {
+        switch recordingState {
+        case .recording:
+            guard let pauseBoundary = recorder.pause() else { return }
+            freezeElapsedTime(at: pauseBoundary)
+            recordingState = .paused
+            telemetry.microphoneLevel = .silent
+            telemetry.systemAudioLevel = .silent
+            telemetry.microphoneHealth = .inactive
+            telemetry.systemAudioHealth = .inactive
+            statusMessage = "Recording paused."
+        case .paused:
+            guard let resumeBoundary = recorder.resume() else { return }
+            activeSegmentStartedAt = resumeBoundary
+            recordingState = .recording
+            microphoneMonitorStartedAt = Date()
+            systemMonitorStartedAt = capturesSystemAudio ? Date() : nil
+            statusMessage = "Recording resumed."
+        case .idle, .countingDown, .starting, .stopping, .failed:
+            break
+        }
+    }
+
+    private func beginRecording() {
+        guard canStartRecording else {
+            errorMessage = "Resolve the preflight checks before recording."
+            return
+        }
+        errorMessage = nil
+        statusMessage = nil
+        countdownTask?.cancel()
+
+        let seconds = countdownDuration.rawValue
+        guard seconds > 0 else {
+            recordingState = .starting
+            Task { await startRecording() }
+            return
+        }
+
+        countdownTask = Task { [weak self] in
+            guard let self else { return }
+            for remaining in stride(from: seconds, through: 1, by: -1) {
+                guard !Task.isCancelled else { return }
+                recordingState = .countingDown(remaining)
+                statusMessage = "Recording starts in \(remaining)…"
+                countdownOverlay.show(
+                    remaining: remaining,
+                    displayID: selectedDisplay?.id
+                )
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            countdownOverlay.hide()
+            countdownTask = nil
+            recordingState = .starting
+            await startRecording()
+        }
+    }
+
+    private func cancelCountdown() {
+        countdownTask?.cancel()
+        countdownTask = nil
+        countdownOverlay.hide()
+        recordingState = .idle
+        statusMessage = "Countdown canceled."
+        restartPreflightMicMonitoring()
+    }
+
     func startRecording() async {
+        recordingState = .starting
         errorMessage = nil
         statusMessage = nil
         await permissions.refresh()
         refreshDiskCapacity()
 
         guard permissions.screenGranted else {
-            errorMessage = "Screen & System Audio permission is required."
+            failRecordingStart("Screen & System Audio permission is required.")
             return
         }
         guard permissions.microphoneGranted else {
-            errorMessage = "Microphone permission is required."
+            failRecordingStart("Microphone permission is required.")
             return
         }
         guard let display = selectedDisplay else {
-            errorMessage = "Select a display to capture."
+            failRecordingStart("Select a display to capture.")
             return
         }
         guard selectedMic != nil else {
-            errorMessage = "Select an available microphone."
+            failRecordingStart("Select an available microphone.")
             return
         }
         guard hasEnoughDiskSpace else {
@@ -344,7 +439,7 @@ final class AppState: ObservableObject {
             formatter.allowedUnits = [.useGB, .useMB]
             formatter.countStyle = .file
             let required = formatter.string(fromByteCount: minimumRequiredDiskBytes)
-            errorMessage = "At least \(required) of free disk space is required for this quality."
+            failRecordingStart("At least \(required) of free disk space is required for this quality.")
             return
         }
 
@@ -353,11 +448,11 @@ final class AppState: ObservableObject {
                 await permissions.request(.camera)
             }
             guard permissions.cameraGranted else {
-                errorMessage = "Camera permission is required for Stream + Cam mode."
+                failRecordingStart("Camera permission is required for Stream + Cam mode.")
                 return
             }
             guard selectedCamera != nil else {
-                errorMessage = "Select an available camera."
+                failRecordingStart("Select an available camera.")
                 return
             }
             cameraManager.start()
@@ -372,19 +467,19 @@ final class AppState: ObservableObject {
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
 
-        recordingState = .starting
         await preflightMicMonitor.stopAndWait()
-        microphoneLevel = .silent
-        systemAudioLevel = .silent
+        telemetry.microphoneLevel = .silent
+        telemetry.systemAudioLevel = .silent
         microphoneMonitorStartedAt = Date()
         systemMonitorStartedAt = capturesSystemAudio ? Date() : nil
         lastMicrophoneSampleAt = nil
         lastSystemSampleAt = nil
         lastMicrophoneSignalAt = nil
         lastSystemSignalAt = nil
+        lastMeterPublicationAt = nil
         microphoneSignalDetectedSinceStart = false
         mixedAudioClippingUntil = nil
-        mixedAudioIsClipping = false
+        telemetry.mixedAudioIsClipping = false
 
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
@@ -440,16 +535,24 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func failRecordingStart(_ message: String) {
+        countdownOverlay.hide()
+        recordingState = .failed(message)
+        errorMessage = message
+        statusMessage = nil
+        restartPreflightMicMonitoring()
+    }
+
     func stopRecording() async {
         recordingState = .stopping
         statusMessage = "Finalizing…"
         let url = await recorder.stop()
         stopTimer()
         recordingState = .idle
-        systemAudioLevel = .silent
-        systemAudioHealth = .inactive
+        telemetry.systemAudioLevel = .silent
+        telemetry.systemAudioHealth = .inactive
         mixedAudioClippingUntil = nil
-        mixedAudioIsClipping = false
+        telemetry.mixedAudioIsClipping = false
         restartPreflightMicMonitoring()
         refreshDiskCapacity()
         if let url {
@@ -471,38 +574,58 @@ final class AppState: ObservableObject {
     }
 
     private func startTimer() {
-        recordStartedAt = Date()
-        elapsed = 0
+        elapsedBeforeActiveSegment = 0
+        activeSegmentStartedAt = ProcessInfo.processInfo.systemUptime
+        telemetry.elapsed = 0
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        // The displayed time has second precision; updating once per second avoids
+        // relaying out the dock four times as often for no visible benefit.
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, let start = self.recordStartedAt else { return }
-                self.elapsed = Date().timeIntervalSince(start)
+                self?.updateElapsedTime()
             }
         }
     }
 
+    private func updateElapsedTime(
+        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        let activeDuration = activeSegmentStartedAt.map { uptime - $0 } ?? 0
+        telemetry.elapsed = max(0, elapsedBeforeActiveSegment + activeDuration)
+    }
+
+    private func freezeElapsedTime(
+        at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        updateElapsedTime(at: uptime)
+        elapsedBeforeActiveSegment = telemetry.elapsed
+        activeSegmentStartedAt = nil
+    }
+
     private func stopTimer() {
+        freezeElapsedTime()
         timer?.invalidate()
         timer = nil
-        recordStartedAt = nil
+        activeSegmentStartedAt = nil
+        elapsedBeforeActiveSegment = 0
     }
 
     private func restartPreflightMicMonitoring() {
         guard !recordingState.isActive else { return }
         guard permissions.microphoneGranted, selectedMic != nil else {
-            microphoneLevel = .silent
-            microphoneHealth = .unavailable
+            telemetry.microphoneLevel = .silent
+            telemetry.microphoneHealth = .unavailable
             preflightMicMonitor.requestStop()
             return
         }
 
         preflightMicError = nil
-        microphoneLevel = .silent
-        microphoneHealth = .listening
+        telemetry.microphoneLevel = .silent
+        telemetry.microphoneHealth = .listening
         microphoneMonitorStartedAt = Date()
         lastMicrophoneSampleAt = nil
         lastMicrophoneSignalAt = nil
+        lastMeterPublicationAt = nil
         microphoneSignalDetectedSinceStart = false
         microphoneClippingUntil = nil
         preflightMicMonitor.start(deviceID: selectedMicID)
@@ -510,16 +633,20 @@ final class AppState: ObservableObject {
 
     private func receiveAudioLevel(_ source: AudioMeterSource, sample: AudioLevelSample) {
         let now = Date()
+        let publishMeter = shouldPublishMeter(at: now)
         switch source {
         case .preflightMicrophone:
-            guard !recordingState.isActive else { return }
-            updateMicrophoneLevel(sample, at: now)
+            guard !recordingState.isCapturing else { return }
+            updateMicrophoneLevel(sample, at: now, publishMeter: publishMeter)
         case .microphone:
-            guard recordingState.isActive else { return }
-            updateMicrophoneLevel(sample, at: now)
+            guard recordingState == .recording else { return }
+            updateMicrophoneLevel(sample, at: now, publishMeter: publishMeter)
         case .system:
+            guard recordingState == .recording else { return }
             let adjusted = sample.applying(gain: systemGain)
-            systemAudioLevel = adjusted
+            if publishMeter {
+                setSystemAudioLevel(adjusted)
+            }
             lastSystemSampleAt = now
             if adjusted.rms >= 0.003 || adjusted.peak >= 0.01 {
                 lastSystemSignalAt = now
@@ -531,9 +658,15 @@ final class AppState: ObservableObject {
         updateAudioHealth(at: now)
     }
 
-    private func updateMicrophoneLevel(_ sample: AudioLevelSample, at now: Date) {
+    private func updateMicrophoneLevel(
+        _ sample: AudioLevelSample,
+        at now: Date,
+        publishMeter: Bool
+    ) {
         let adjusted = sample.applying(gain: micGain)
-        microphoneLevel = adjusted
+        if publishMeter {
+            setMicrophoneLevel(adjusted)
+        }
         lastMicrophoneSampleAt = now
         preflightMicError = nil
         if adjusted.rms >= 0.003 || adjusted.peak >= 0.01 {
@@ -547,7 +680,7 @@ final class AppState: ObservableObject {
 
     private func startMeterTimer() {
         meterTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 let now = Date()
@@ -561,16 +694,25 @@ final class AppState: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func updateAudioHealth(at now: Date) {
-        mixedAudioIsClipping = mixedAudioClippingUntil.map { $0 > now } ?? false
-        if lastMicrophoneSampleAt.map({ now.timeIntervalSince($0) > 0.35 }) ?? false {
-            microphoneLevel = .silent
+    private func shouldPublishMeter(at now: Date) -> Bool {
+        guard lastMeterPublicationAt.map({ now.timeIntervalSince($0) >= 0.25 }) ?? true else {
+            return false
         }
-        if lastSystemSampleAt.map({ now.timeIntervalSince($0) > 0.35 }) ?? false {
-            systemAudioLevel = .silent
+        lastMeterPublicationAt = now
+        return true
+    }
+
+    private func updateAudioHealth(at now: Date) {
+        setMixedAudioClipping(mixedAudioClippingUntil.map { $0 > now } ?? false)
+        if lastMicrophoneSampleAt.map({ now.timeIntervalSince($0) > 0.35 }) == true {
+            setMicrophoneLevel(.silent)
+        }
+        if lastSystemSampleAt.map({ now.timeIntervalSince($0) > 0.35 }) == true {
+            setSystemAudioLevel(.silent)
         }
 
-        if micGain <= 0.001 {
+        let microphoneHealth: AudioSignalHealth
+        if recordingState == .paused || micGain <= 0.001 {
             microphoneHealth = .inactive
         } else if !permissions.microphoneGranted || selectedMic == nil || preflightMicError != nil {
             microphoneHealth = .unavailable
@@ -584,12 +726,14 @@ final class AppState: ObservableObject {
                   lastMicrophoneSignalAt.map({ now.timeIntervalSince($0) > 8 }) ?? true
         {
             microphoneHealth = .silent
-        } else if !recordingState.isActive, !microphoneSignalDetectedSinceStart {
+        } else if !recordingState.isCapturing, !microphoneSignalDetectedSinceStart {
             microphoneHealth = .silent
         } else {
             microphoneHealth = .healthy
         }
+        setMicrophoneHealth(microphoneHealth)
 
+        let systemAudioHealth: AudioSignalHealth
         if !capturesSystemAudio || systemGain <= 0.001 || recordingState != .recording {
             systemAudioHealth = .inactive
         } else if systemClippingUntil.map({ $0 > now }) == true {
@@ -601,6 +745,32 @@ final class AppState: ObservableObject {
         } else {
             systemAudioHealth = .healthy
         }
+        setSystemAudioHealth(systemAudioHealth)
+    }
+
+    private func setMicrophoneLevel(_ level: AudioLevelSample) {
+        guard telemetry.microphoneLevel != level else { return }
+        telemetry.microphoneLevel = level
+    }
+
+    private func setSystemAudioLevel(_ level: AudioLevelSample) {
+        guard telemetry.systemAudioLevel != level else { return }
+        telemetry.systemAudioLevel = level
+    }
+
+    private func setMicrophoneHealth(_ health: AudioSignalHealth) {
+        guard telemetry.microphoneHealth != health else { return }
+        telemetry.microphoneHealth = health
+    }
+
+    private func setSystemAudioHealth(_ health: AudioSignalHealth) {
+        guard telemetry.systemAudioHealth != health else { return }
+        telemetry.systemAudioHealth = health
+    }
+
+    private func setMixedAudioClipping(_ isClipping: Bool) {
+        guard telemetry.mixedAudioIsClipping != isClipping else { return }
+        telemetry.mixedAudioIsClipping = isClipping
     }
 
     private func refreshDiskCapacity() {

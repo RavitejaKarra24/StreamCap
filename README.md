@@ -13,6 +13,8 @@ Built with **SwiftUI + ScreenCaptureKit + AVFoundation** — the right stack for
 
 - Independent **System audio** and **Microphone** gain sliders (live while recording)
 - Live dB meters, silence/clipping warnings, and preflight checks for sources and disk space
+- Configurable start countdown, sticky recording controls, and pause/resume without timeline gaps
+- 1080p / 24 fps default capture profile that balances quality, CPU use, and temperature
 - Camera tile shapes: **Circle / Rounded / Square**, resizable, mirror toggle
 - Control UI excluded from the recording; camera is **software-composited** as a clean tile
 - Hardware-friendly **H.264** MP4 output via `AVAssetWriter`
@@ -73,16 +75,17 @@ open .build/debug/StreamCap.app
 4. Speak into the selected mic and confirm the preflight meter detects a signal.
 5. Set system + mic levels.
 6. In Stream mode, drag the floating tile where you want it.
-7. Hit **Start** (or press **Space**).
-8. Stop when done — file lands in `~/Movies/StreamCap`.
+7. Click **Start**.
+8. Use the on-screen **Pause/Resume** and **Stop** controls when needed; paused time is removed from the output.
+9. Recordings land in `~/Movies/StreamCap`.
 
 ## Architecture
 
 ```
 Sources/StreamCap/
   StreamCapApp.swift          App entry
-  ContentView.swift           Control panel UI
-  AppState.swift              Orchestration
+  ContentView.swift           Control panel UI + sticky recording dock
+  AppState.swift              Orchestration, countdown, pause state
   ScreenRecorder.swift        ScreenCaptureKit + AVAssetWriter + audio mix
   FrameCompositor.swift       Software camera PiP into frames
   MicCapture.swift            Mic → 48 kHz mono ring buffer + level samples
@@ -90,6 +93,7 @@ Sources/StreamCap/
   PCMRingBuffer.swift         Thread-safe float ring
   CameraManager.swift         AVCaptureSession + latest frame
   CameraOverlayWindow.swift   Floating preview / positioner
+  CountdownOverlayWindow.swift Pre-recording countdown HUD
   Permissions.swift           Screen / cam / mic
   Models.swift                Shared types
 ```

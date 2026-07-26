@@ -23,6 +23,8 @@ final class MicCapture: NSObject, @unchecked Sendable {
 
     private var converter: AVAudioConverter?
     private var converterInFormat: AVAudioFormat?
+    /// Read and written only on `sampleQueue`.
+    private var isPaused = false
     private let targetFormat: AVAudioFormat
 
     static let targetSampleRate: Double = 48_000
@@ -161,6 +163,7 @@ final class MicCapture: NSObject, @unchecked Sendable {
 
         converter = nil
         converterInFormat = nil
+        sampleQueue.sync { isPaused = false }
         didReceiveAudio = false
         activeDeviceName = captureDevice.localizedName
         ring.reset()
@@ -184,6 +187,14 @@ final class MicCapture: NSObject, @unchecked Sendable {
         )
     }
 
+    func setPaused(_ paused: Bool) {
+        sampleQueue.sync {
+            isPaused = paused
+            converter?.reset()
+            ring.reset()
+        }
+    }
+
     func stop() {
         lock.lock()
         defer { lock.unlock() }
@@ -197,6 +208,7 @@ final class MicCapture: NSObject, @unchecked Sendable {
         session.commitConfiguration()
         converter = nil
         converterInFormat = nil
+        sampleQueue.sync { isPaused = false }
         isRunning = false
         didReceiveAudio = false
         activeDeviceName = ""
@@ -221,7 +233,7 @@ extension MicCapture: AVCaptureAudioDataOutputSampleBufferDelegate {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard isRunning, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        guard !isPaused, isRunning, CMSampleBufferDataIsReady(sampleBuffer) else { return }
         guard let pcm = Self.makePCMBuffer(from: sampleBuffer) else { return }
         guard let converted = convertDraining(pcm),
               let data = converted.floatChannelData
@@ -261,7 +273,7 @@ extension MicCapture: AVCaptureAudioDataOutputSampleBufferDelegate {
 
     private func emitLevelIfNeeded(samples: UnsafePointer<Float>, count: Int) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastLevelEmission >= 0.05 else { return }
+        guard now - lastLevelEmission >= 0.1 else { return }
         lastLevelEmission = now
 
         var sumOfSquares: Float = 0
@@ -602,7 +614,8 @@ extension MicCapture {
             guard let c = AVAudioConverter(from: source, to: targetFormat) else {
                 return linearResampleMono(input)
             }
-            c.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+            // Voice capture does not benefit from the most CPU-intensive resampler mode.
+            c.sampleRateConverterQuality = AVAudioQuality.high.rawValue
             converter = c
             converterInFormat = input.format
             NSLog(

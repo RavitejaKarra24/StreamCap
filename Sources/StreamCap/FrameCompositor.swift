@@ -5,11 +5,27 @@ import Foundation
 
 /// Software picture-in-picture: draws a shaped camera tile onto each screen frame.
 /// Avoids ScreenCaptureKit picking up window chrome around a transparent overlay.
-enum FrameCompositor {
-    private static let ciContext = CIContext(options: [
+///
+/// The compositor is owned by `ScreenRecorder` and used only from its serial video queue.
+final class FrameCompositor {
+    private let ciContext = CIContext(options: [
         .useSoftwareRenderer: false,
         .cacheIntermediates: false,
     ])
+
+    private struct TileAssetKey: Equatable {
+        let shape: CameraShape
+        let width: Int
+        let height: Int
+    }
+
+    private struct TileAssets {
+        let mask: CIImage
+        let ring: CIImage
+    }
+
+    private var cachedAssetKey: TileAssetKey?
+    private var cachedAssets: TileAssets?
 
     struct TileLayout: Sendable {
         var shape: CameraShape
@@ -22,7 +38,7 @@ enum FrameCompositor {
         var displayPointSize: CGSize
     }
 
-    static func composite(
+    func composite(
         screen: CVPixelBuffer,
         camera: CVPixelBuffer?,
         layout: TileLayout?
@@ -66,25 +82,26 @@ enum FrameCompositor {
         cam = cam.transformed(by: CGAffineTransform(scaleX: fillScale, y: fillScale))
 
         if layout.mirror {
-            let e = cam.extent
+            let extent = cam.extent
             cam = cam.transformed(
-                by: CGAffineTransform(translationX: e.midX, y: e.midY)
+                by: CGAffineTransform(translationX: extent.midX, y: extent.midY)
                     .scaledBy(x: -1, y: 1)
-                    .translatedBy(x: -e.midX, y: -e.midY)
+                    .translatedBy(x: -extent.midX, y: -extent.midY)
             )
         }
 
         // Center into the tile rect.
-        let e = cam.extent
+        let extent = cam.extent
         if layout.shape == .rectangle {
             // Fit centered; letterbox area stays transparent (screen shows through).
-            let dx = tileRect.midX - e.midX
-            let dy = tileRect.midY - e.midY
-            cam = cam.transformed(by: CGAffineTransform(translationX: dx, y: dy))
+            cam = cam.transformed(by: CGAffineTransform(
+                translationX: tileRect.midX - extent.midX,
+                y: tileRect.midY - extent.midY
+            ))
         } else {
             let crop = CGRect(
-                x: e.midX - tileRect.width / 2,
-                y: e.midY - tileRect.height / 2,
+                x: extent.midX - tileRect.width / 2,
+                y: extent.midY - tileRect.height / 2,
                 width: tileRect.width,
                 height: tileRect.height
             )
@@ -96,16 +113,23 @@ enum FrameCompositor {
                 ))
         }
 
-        let mask = makeShapeMask(shape: layout.shape, tileRect: tileRect, frameSize: CGSize(width: screenW, height: screenH))
-        let masked = cam.applyingFilter("CIBlendWithMask", parameters: [
-            kCIInputBackgroundImageKey: CIImage.empty().cropped(to: screenImage.extent),
+        let assets = tileAssets(shape: layout.shape, size: tileRect.size)
+        let mask = assets.mask.transformed(by: CGAffineTransform(
+            translationX: tileRect.minX,
+            y: tileRect.minY
+        ))
+        let transparentTile = CIImage.empty().cropped(to: tileRect)
+        let maskedCamera = cam.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: transparentTile,
             kCIInputMaskImageKey: mask,
         ])
+        let ring = assets.ring.transformed(by: CGAffineTransform(
+            translationX: tileRect.minX,
+            y: tileRect.minY
+        ))
+        let composed = ring.composited(over: maskedCamera.composited(over: screenImage))
 
-        let ring = makeRing(shape: layout.shape, tileRect: tileRect, frameSize: CGSize(width: screenW, height: screenH))
-        let composed = ring.composited(over: masked.composited(over: screenImage))
-
-        var out: CVPixelBuffer?
+        var output: CVPixelBuffer?
         CVPixelBufferCreate(
             kCFAllocatorDefault,
             screenW,
@@ -115,62 +139,71 @@ enum FrameCompositor {
                 kCVPixelBufferMetalCompatibilityKey: true,
                 kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
             ] as CFDictionary,
-            &out
+            &output
         )
-        guard let out else { return screen }
+        guard let output else { return screen }
 
         ciContext.render(
             composed,
-            to: out,
+            to: output,
             bounds: CGRect(x: 0, y: 0, width: screenW, height: screenH),
             colorSpace: CGColorSpaceCreateDeviceRGB()
         )
-        return out
+        return output
     }
 
-    // MARK: - Masks
-
-    private static func makeShapeMask(shape: CameraShape, tileRect: CGRect, frameSize: CGSize) -> CIImage {
-        render(frameSize: frameSize) { ctx in
-            ctx.setFillColor(NSColor.white.cgColor)
-            ctx.addPath(path(shape: shape, rect: tileRect))
-            ctx.fillPath()
+    private func tileAssets(shape: CameraShape, size: CGSize) -> TileAssets {
+        let key = TileAssetKey(
+            shape: shape,
+            width: max(Int(size.width), 1),
+            height: max(Int(size.height), 1)
+        )
+        if key == cachedAssetKey, let cachedAssets {
+            return cachedAssets
         }
-    }
 
-    private static func makeRing(shape: CameraShape, tileRect: CGRect, frameSize: CGSize) -> CIImage {
-        let line = max(2.0, min(tileRect.width, tileRect.height) * 0.012)
-        let inset = tileRect.insetBy(dx: line / 2, dy: line / 2)
-        return render(frameSize: frameSize) { ctx in
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.85).cgColor)
-            ctx.setLineWidth(line)
-            ctx.addPath(path(shape: shape, rect: inset))
-            ctx.strokePath()
+        let rect = CGRect(x: 0, y: 0, width: key.width, height: key.height)
+        let mask = render(size: rect.size) { context in
+            context.setFillColor(NSColor.white.cgColor)
+            context.addPath(path(shape: shape, rect: rect))
+            context.fillPath()
         }
+        let ring = render(size: rect.size) { context in
+            let line = max(2.0, min(rect.width, rect.height) * 0.012)
+            let inset = rect.insetBy(dx: line / 2, dy: line / 2)
+            context.setStrokeColor(NSColor.white.withAlphaComponent(0.85).cgColor)
+            context.setLineWidth(line)
+            context.addPath(path(shape: shape, rect: inset))
+            context.strokePath()
+        }
+        let assets = TileAssets(mask: mask, ring: ring)
+        cachedAssetKey = key
+        cachedAssets = assets
+        return assets
     }
 
-    private static func path(shape: CameraShape, rect: CGRect) -> CGPath {
+    private func path(shape: CameraShape, rect: CGRect) -> CGPath {
         switch shape {
         case .circle:
             return CGPath(ellipseIn: rect, transform: nil)
         case .rounded:
-            let r = min(28, min(rect.width, rect.height) * 0.18)
-            return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+            let radius = min(28, min(rect.width, rect.height) * 0.18)
+            return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
         case .square:
             return CGPath(roundedRect: rect, cornerWidth: 8, cornerHeight: 8, transform: nil)
         case .rectangle:
-            let r = min(16, min(rect.width, rect.height) * 0.08)
-            return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+            let radius = min(16, min(rect.width, rect.height) * 0.08)
+            return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
         }
     }
 
-    private static func render(frameSize: CGSize, draw: (CGContext) -> Void) -> CIImage {
-        let w = max(Int(frameSize.width), 1)
-        let h = max(Int(frameSize.height), 1)
-        guard let ctx = CGContext(
+    private func render(size: CGSize, draw: (CGContext) -> Void) -> CIImage {
+        let width = max(Int(size.width), 1)
+        let height = max(Int(size.height), 1)
+        guard let context = CGContext(
             data: nil,
-            width: w,
-            height: h,
+            width: width,
+            height: height,
             bitsPerComponent: 8,
             bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceRGB(),
@@ -178,18 +211,18 @@ enum FrameCompositor {
         ) else {
             return CIImage.empty()
         }
-        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
-        ctx.setShouldAntialias(true)
-        draw(ctx)
-        guard let image = ctx.makeImage() else { return CIImage.empty() }
+        context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setShouldAntialias(true)
+        draw(context)
+        guard let image = context.makeImage() else { return CIImage.empty() }
         return CIImage(cgImage: image)
     }
 }
 
 private extension CIImage {
     func matchedExtentToOriginZero() -> CIImage {
-        let e = extent
-        if e.origin == .zero { return self }
-        return transformed(by: CGAffineTransform(translationX: -e.origin.x, y: -e.origin.y))
+        let extent = extent
+        if extent.origin == .zero { return self }
+        return transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
     }
 }

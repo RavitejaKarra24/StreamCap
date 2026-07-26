@@ -52,9 +52,15 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
 
     private let micRing = PCMRingBuffer(capacity: 48_000 * 4)
     private lazy var micCapture = MicCapture(ring: micRing)
+    private let compositor = FrameCompositor()
 
     private var sessionStarted = false
     private var isRecording = false
+    private var isPaused = false
+    private var pauseStartedAtHostTime: CMTime?
+    private var accumulatedPauseDuration: CMTime = .zero
+    private var resumeSourceCutoff: CMTime?
+    private var mediaGeneration: UInt64 = 0
     private var firstSampleTime: CMTime?
     private var systemGain: Float = 1
     private var micGain: Float = 1
@@ -85,6 +91,19 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     private(set) var activeMicName: String = ""
     private var outputURL: URL?
 
+    private struct MediaTicket {
+        let presentationTime: CMTime
+        let generation: UInt64
+        let systemGain: Float
+        let micGain: Float
+    }
+
+    private struct MicOnlyTicket {
+        let presentationTime: CMTime
+        let generation: UInt64
+        let micGain: Float
+    }
+
     func start(config: RecorderConfiguration) async throws {
         _ = await stopInternal(finishWriter: false)
 
@@ -98,6 +117,13 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         micCapture.gain = 1
         sessionStarted = false
         firstSampleTime = nil
+        syncQueue.sync {
+            self.isPaused = false
+            self.pauseStartedAtHostTime = nil
+            self.accumulatedPauseDuration = .zero
+            self.resumeSourceCutoff = nil
+            self.mediaGeneration &+= 1
+        }
         audioFramesWritten = 0
         audioSampleCount = 0
         lastSystemLevelEmission = 0
@@ -133,14 +159,11 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         streamConfig.width = width
         streamConfig.height = height
         streamConfig.scalesToFit = false
-        streamConfig.queueDepth = 8
+        // A shallow queue limits work backlog and keeps thermals predictable under load.
+        streamConfig.queueDepth = 5
         streamConfig.showsCursor = config.showsCursor
         streamConfig.colorSpaceName = CGColorSpace.sRGB
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
-        if #available(macOS 14.0, *) {
-            // Prefer the highest source when scaling down ourselves via width/height.
-            streamConfig.captureResolution = .best
-        }
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(config.fps, 15)))
         streamConfig.capturesAudio = config.capturesSystemAudio
         if #available(macOS 14.2, *) {
@@ -189,7 +212,10 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             throw error
         }
         self.stream = stream
-        isRecording = true
+        syncQueue.sync {
+            self.isRecording = true
+            self.mediaGeneration &+= 1
+        }
 
         // Mic-only (or backup) clock when system audio isn't driving the writer.
         if !config.capturesSystemAudio, wantsMic {
@@ -215,8 +241,52 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         }
     }
 
+    func pause() -> TimeInterval? {
+        let boundary: CMTime? = syncQueue.sync {
+            guard isRecording, !isPaused else { return nil }
+            let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
+            isPaused = true
+            pauseStartedAtHostTime = hostTime
+            mediaGeneration &+= 1
+            return hostTime
+        }
+        if boundary != nil {
+            micCapture.setPaused(true)
+            micRing.reset()
+        }
+        return boundary.map(CMTimeGetSeconds)
+    }
+
+    func resume() -> TimeInterval? {
+        let boundary: CMTime? = syncQueue.sync {
+            guard isRecording, isPaused, let pauseStartedAtHostTime else { return nil }
+            let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
+            let pauseDuration = CMTimeSubtract(hostTime, pauseStartedAtHostTime)
+            if CMTimeCompare(pauseDuration, .zero) > 0 {
+                accumulatedPauseDuration = CMTimeAdd(accumulatedPauseDuration, pauseDuration)
+            }
+            self.pauseStartedAtHostTime = nil
+            resumeSourceCutoff = hostTime
+            mediaGeneration &+= 1
+            isPaused = false
+            return hostTime
+        }
+        if boundary != nil {
+            micCapture.setPaused(false)
+            micRing.reset()
+        }
+        return boundary.map(CMTimeGetSeconds)
+    }
+
     private func stopInternal(finishWriter: Bool) async -> URL? {
-        isRecording = false
+        syncQueue.sync {
+            self.isRecording = false
+            self.isPaused = false
+            self.pauseStartedAtHostTime = nil
+            self.resumeSourceCutoff = nil
+            self.mediaGeneration &+= 1
+        }
+        micCapture.setPaused(false)
         stopMicOnlyTimer()
         let currentStream = stream
         stream = nil
@@ -330,54 +400,88 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         self.pixelAdaptor = adaptor
     }
 
-    private func ensureSessionStarted(at time: CMTime) {
+    private func mediaTicket(for sourceTime: CMTime) -> MediaTicket? {
         syncQueue.sync {
-            guard !sessionStarted, let writer, writer.status == .writing else { return }
-            writer.startSession(atSourceTime: time)
-            sessionStarted = true
-            firstSampleTime = time
-            NSLog("StreamCap: writer session started at %.3f", CMTimeGetSeconds(time))
+            guard isRecording, !isPaused, sourceTime.isValid, sourceTime.isNumeric else {
+                return nil
+            }
+            if let resumeSourceCutoff, CMTimeCompare(sourceTime, resumeSourceCutoff) < 0 {
+                return nil
+            }
+            return MediaTicket(
+                presentationTime: CMTimeSubtract(sourceTime, accumulatedPauseDuration),
+                generation: mediaGeneration,
+                systemGain: systemGain,
+                micGain: micGain
+            )
         }
+    }
+
+    private func micOnlyTicket() -> MicOnlyTicket? {
+        syncQueue.sync {
+            guard isRecording, !isPaused, sessionStarted, let firstSampleTime else { return nil }
+            let presentationTime = CMTimeAdd(
+                firstSampleTime,
+                CMTime(value: audioFramesWritten, timescale: CMTimeScale(audioSampleRate))
+            )
+            return MicOnlyTicket(
+                presentationTime: presentationTime,
+                generation: mediaGeneration,
+                micGain: micGain
+            )
+        }
+    }
+
+    /// Must be called on `syncQueue`.
+    private func startSessionIfNeeded(at time: CMTime) {
+        guard !sessionStarted, let writer, writer.status == .writing else { return }
+        writer.startSession(atSourceTime: time)
+        sessionStarted = true
+        firstSampleTime = time
+        NSLog("StreamCap: writer session started at %.3f", CMTimeGetSeconds(time))
     }
 
     // MARK: - Video
 
     private func appendVideo(sampleBuffer: CMSampleBuffer) {
-        guard isRecording,
-              CMSampleBufferDataIsReady(sampleBuffer),
+        guard CMSampleBufferDataIsReady(sampleBuffer),
               let pixelBuffer = sampleBuffer.imageBuffer
         else { return }
 
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        ensureSessionStarted(at: pts)
+        let sourcePTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard let ticket = mediaTicket(for: sourcePTS) else { return }
 
         let outputBuffer: CVPixelBuffer
         if compositeCamera {
             let cam = cameraFrameProvider?()
             let layout = tileLayoutProvider?()
-            outputBuffer = FrameCompositor.composite(screen: pixelBuffer, camera: cam, layout: layout)
+            outputBuffer = compositor.composite(screen: pixelBuffer, camera: cam, layout: layout)
         } else {
             outputBuffer = pixelBuffer
         }
 
         syncQueue.async {
-            guard self.sessionStarted,
+            guard self.isRecording,
+                  !self.isPaused,
+                  ticket.generation == self.mediaGeneration,
                   let writer = self.writer, writer.status == .writing,
                   let input = self.videoInput,
                   let adaptor = self.pixelAdaptor,
                   input.isReadyForMoreMediaData
             else { return }
-            _ = adaptor.append(outputBuffer, withPresentationTime: pts)
+            self.startSessionIfNeeded(at: ticket.presentationTime)
+            guard self.sessionStarted else { return }
+            _ = adaptor.append(outputBuffer, withPresentationTime: ticket.presentationTime)
         }
     }
 
     // MARK: - System audio callback → mix + write (primary path)
 
     private func handleSystemAudio(_ sampleBuffer: CMSampleBuffer) {
-        guard isRecording, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        ensureSessionStarted(at: pts)
+        let sourcePTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard let ticket = mediaTicket(for: sourcePTS) else { return }
 
         let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
         guard frameCount > 0 else { return }
@@ -396,8 +500,8 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             }
         }
 
-        let sGain = systemGain
-        let mGain = micGain
+        let sGain = ticket.systemGain
+        let mGain = ticket.micGain
         let ch = audioChannels
 
         // Ensure stereo interleaved length.
@@ -425,10 +529,16 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             channels: ch,
             sampleRate: audioSampleRate,
             frameCount: frameCount,
-            presentationTime: pts
+            presentationTime: ticket.presentationTime
         ) else { return }
 
-        appendAudioSample(out, frames: frameCount)
+        appendAudioSample(
+            out,
+            frames: frameCount,
+            generation: ticket.generation,
+            sessionStartTime: ticket.presentationTime,
+            advancesSyntheticClock: false
+        )
     }
 
     private func emitMixClippingIfNeeded() {
@@ -440,7 +550,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
 
     private func emitSystemLevelIfNeeded(samples: [Float]) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastSystemLevelEmission >= 0.05, !samples.isEmpty else { return }
+        guard now - lastSystemLevelEmission >= 0.1, !samples.isEmpty else { return }
         lastSystemLevelEmission = now
 
         var sumOfSquares: Float = 0
@@ -473,9 +583,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     }
 
     private func writeMicOnlyChunk() {
-        guard isRecording else { return }
-        // Wait for video clock so A/V share a timeline.
-        guard sessionStarted, let start = firstSampleTime else { return }
+        guard let ticket = micOnlyTicket() else { return }
 
         let frames = micOnlyFrames
         let ch = audioChannels
@@ -486,45 +594,62 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             }
         }
 
-        let mGain = micGain
         var mixed = [Float](repeating: 0, count: frames * ch)
         for f in 0..<frames {
-            let s = clampAudio(mic[f] * mGain)
+            let s = clampAudio(mic[f] * ticket.micGain)
             for c in 0..<ch {
                 mixed[f * ch + c] = s
             }
         }
 
-        let pts = CMTimeAdd(start, CMTime(value: audioFramesWritten, timescale: CMTimeScale(audioSampleRate)))
         guard let out = makeFloatSampleBuffer(
             interleaved: mixed,
             channels: ch,
             sampleRate: audioSampleRate,
             frameCount: frames,
-            presentationTime: pts
+            presentationTime: ticket.presentationTime
         ) else { return }
 
-        // Advance timeline only if append succeeds.
-        if appendAudioSample(out, frames: frames) {
-            audioFramesWritten += Int64(frames)
-        }
+        appendAudioSample(
+            out,
+            frames: frames,
+            generation: ticket.generation,
+            sessionStartTime: nil,
+            advancesSyntheticClock: true
+        )
     }
 
     @discardableResult
-    private func appendAudioSample(_ sample: CMSampleBuffer, frames: Int) -> Bool {
+    private func appendAudioSample(
+        _ sample: CMSampleBuffer,
+        frames: Int,
+        generation: UInt64,
+        sessionStartTime: CMTime?,
+        advancesSyntheticClock: Bool
+    ) -> Bool {
         var ok = false
         syncQueue.sync {
-            guard self.sessionStarted,
+            guard self.isRecording,
+                  !self.isPaused,
+                  generation == self.mediaGeneration,
                   let writer = self.writer, writer.status == .writing,
                   let input = self.audioInput
             else { return }
-            if !input.isReadyForMoreMediaData {
+
+            if let sessionStartTime {
+                self.startSessionIfNeeded(at: sessionStartTime)
+            }
+            guard self.sessionStarted, input.isReadyForMoreMediaData else {
                 // Drop rather than block the capture callback.
                 return
             }
+
             ok = input.append(sample)
             if ok {
                 self.audioSampleCount += Int64(frames)
+                if advancesSyntheticClock {
+                    self.audioFramesWritten += Int64(frames)
+                }
             } else {
                 NSLog("StreamCap: audio append failed writer=\(writer.status.rawValue) err=\(writer.error?.localizedDescription ?? "-")")
             }
@@ -715,7 +840,11 @@ extension ScreenRecorder: SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        isRecording = false
+        syncQueue.sync {
+            self.isRecording = false
+            self.isPaused = false
+            self.mediaGeneration &+= 1
+        }
         Task { @MainActor in
             self.onError?(error)
         }

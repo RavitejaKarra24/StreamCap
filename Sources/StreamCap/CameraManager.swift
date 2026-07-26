@@ -1,5 +1,4 @@
 import AVFoundation
-import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -19,7 +18,6 @@ final class CameraManager: NSObject, ObservableObject {
     private let sessionQueue = DispatchQueue(label: "com.streamcap.camera.session")
     private let frameQueue = DispatchQueue(label: "com.streamcap.camera.frames")
 
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let frameLock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
     private var lockedAspect: CGFloat = 16.0 / 9.0
@@ -160,10 +158,11 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private static func configurePreferredFormat(for device: AVCaptureDevice) {
-        // Pick the highest-res landscape format ≤ 1920 on the long edge for a clean PiP source.
+        // A 1280 px source is more than enough for a small PiP tile and avoids
+        // spending camera/ISP bandwidth on detail that will be downscaled away.
         let candidates = device.formats.filter { format in
             let d = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            return d.width >= d.height && d.width <= 1920
+            return d.width >= d.height && d.width <= 1280
         }
         let best = candidates.max { a, b in
             let da = CMVideoFormatDescriptionGetDimensions(a.formatDescription)
@@ -174,9 +173,10 @@ final class CameraManager: NSObject, ObservableObject {
         do {
             try device.lockForConfiguration()
             device.activeFormat = best
-            if device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= 30 }) {
-                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
-                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+            if device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= 24 }) {
+                // PiP motion remains natural at 24 fps while using less camera/ISP power.
+                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 24)
+                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 24)
             }
             device.unlockForConfiguration()
         } catch {

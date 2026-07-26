@@ -9,29 +9,33 @@ struct ContentView: View {
         ZStack {
             background
 
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 18) {
-                    header
-                    modePicker
-                    if !app.permissions.screenGranted
-                        || !app.permissions.microphoneGranted
-                        || (app.mode == .streaming && !app.permissions.cameraGranted)
-                    {
-                        permissionsCard
+            VStack(spacing: 0) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 18) {
+                        header
+                        modePicker
+                        if !app.permissions.screenGranted
+                            || !app.permissions.microphoneGranted
+                            || (app.mode == .streaming && !app.permissions.cameraGranted)
+                        {
+                            permissionsCard
+                        }
+                        sourceCard
+                        if app.mode == .streaming {
+                            cameraCard
+                        }
+                        audioCard
+                        optionsCard
+                        preflightCard
                     }
-                    sourceCard
-                    if app.mode == .streaming {
-                        cameraCard
-                    }
-                    audioCard
-                    optionsCard
-                    preflightCard
-                    recordSection
-                    footerStatus
+                    .padding(22)
+                    .padding(.bottom, 4)
+                    .opacity(appeared ? 1 : 0)
+                    .offset(y: appeared ? 0 : 8)
                 }
-                .padding(22)
-                .opacity(appeared ? 1 : 0)
-                .offset(y: appeared ? 0 : 8)
+
+                recordingDock
+                    .opacity(appeared ? 1 : 0)
             }
         }
         .frame(width: 460)
@@ -100,8 +104,8 @@ struct ContentView: View {
                     .foregroundStyle(.white.opacity(0.55))
             }
             Spacer()
-            if app.recordingState == .recording {
-                LiveBadge(elapsed: app.elapsed)
+            if app.recordingState == .recording || app.recordingState == .paused {
+                LiveBadge(telemetry: app.telemetry, isPaused: app.recordingState == .paused)
             }
         }
         .padding(.top, 8)
@@ -152,6 +156,8 @@ struct ContentView: View {
             }
         }
         .cardStyle()
+        .disabled(configurationLocked)
+        .opacity(configurationLocked ? 0.6 : 1)
     }
 
     private var permissionsCard: some View {
@@ -217,6 +223,8 @@ struct ContentView: View {
             }
         }
         .cardStyle()
+        .disabled(configurationLocked)
+        .opacity(configurationLocked ? 0.6 : 1)
     }
 
     private var cameraCard: some View {
@@ -277,40 +285,14 @@ struct ContentView: View {
     }
 
     private var audioCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            sectionLabel("Audio mix")
-
-            GainSlider(
-                title: "System audio",
-                icon: "speaker.wave.2.fill",
-                value: $app.systemGain,
-                level: app.systemAudioLevel,
-                health: app.systemAudioHealth,
-                tint: .cyan,
-                enabled: $app.capturesSystemAudio
-            )
-
-            GainSlider(
-                title: "Microphone",
-                icon: "mic.fill",
-                value: $app.micGain,
-                level: app.microphoneLevel,
-                health: app.microphoneHealth,
-                tint: .pink,
-                enabled: .constant(true)
-            )
-
-            if app.mixedAudioIsClipping {
-                Label("Combined audio is clipping. Lower one or both gains.", systemImage: "waveform.badge.exclamationmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.red)
-            }
-
-            Text("Meters show the recorded signal after gain. Set either source to 0 to mute it; changes apply live.")
-                .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.45))
-        }
-        .cardStyle()
+        RecordingAudioCard(
+            telemetry: app.telemetry,
+            systemGain: $app.systemGain,
+            micGain: $app.micGain,
+            capturesSystemAudio: $app.capturesSystemAudio,
+            canToggleSystemAudio: !configurationLocked,
+            isPaused: app.recordingState == .paused
+        )
     }
 
     private var optionsCard: some View {
@@ -338,6 +320,14 @@ struct ContentView: View {
                 Text(qualityFootnote)
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.4))
+                if app.captureQuality == .native,
+                   let display = app.selectedDisplay,
+                   max(display.width, display.height) > 1_920
+                {
+                    Label("Native resolution uses substantially more CPU and power.", systemImage: "bolt.trianglebadge.exclamationmark")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.orange)
+                }
             }
 
             HStack {
@@ -345,11 +335,24 @@ struct ContentView: View {
                     .foregroundStyle(.white.opacity(0.8))
                 Spacer()
                 Picker("", selection: $app.fps) {
+                    Text("24 fps · Recommended").tag(24)
                     Text("30 fps").tag(30)
                     Text("60 fps").tag(60)
                 }
                 .labelsHidden()
                 .frame(width: 110)
+            }
+            HStack {
+                Text("Start countdown")
+                    .foregroundStyle(.white.opacity(0.8))
+                Spacer()
+                Picker("Start countdown", selection: $app.countdownDuration) {
+                    ForEach(CountdownDuration.allCases) { duration in
+                        Text(duration.title).tag(duration)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 130)
             }
             Toggle("Show cursor", isOn: $app.showsCursor)
                 .foregroundStyle(.white.opacity(0.85))
@@ -368,6 +371,8 @@ struct ContentView: View {
             }
         }
         .cardStyle()
+        .disabled(configurationLocked)
+        .opacity(configurationLocked ? 0.6 : 1)
     }
 
     private var preflightCard: some View {
@@ -375,9 +380,14 @@ struct ContentView: View {
             HStack {
                 sectionLabel("Preflight")
                 Spacer()
-                Label(preflightSummaryTitle, systemImage: preflightSummaryIcon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(preflightSummaryColor)
+                LivePreflightSummary(
+                    telemetry: app.telemetry,
+                    canStartRecording: app.canStartRecording,
+                    storageState: storagePreflightState,
+                    isPaused: app.recordingState == .paused,
+                    isRecording: app.recordingState == .recording,
+                    capturesSystemAudio: app.capturesSystemAudio
+                )
             }
 
             PreflightRow(
@@ -386,11 +396,12 @@ struct ContentView: View {
                 detail: screenPreflightDetail,
                 state: screenPreflightState
             )
-            PreflightRow(
-                icon: "mic.fill",
-                title: "Microphone",
-                detail: microphonePreflightDetail,
-                state: microphonePreflightState
+            LiveMicrophonePreflightRow(
+                telemetry: app.telemetry,
+                microphoneGranted: app.permissions.microphoneGranted,
+                microphoneName: app.selectedMic?.name,
+                preflightError: app.preflightMicError,
+                isPaused: app.recordingState == .paused
             )
             if app.mode == .streaming {
                 PreflightRow(
@@ -410,36 +421,88 @@ struct ContentView: View {
         .cardStyle()
     }
 
-    private var recordSection: some View {
-        VStack(spacing: 12) {
-            Button {
-                app.toggleRecording()
-            } label: {
-                HStack(spacing: 10) {
-                    if app.recordingState == .starting || app.recordingState == .stopping {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(.white)
-                    } else {
-                        Image(systemName: app.recordingState == .recording ? "stop.fill" : "record.circle.fill")
-                            .font(.system(size: 18, weight: .bold))
+    private var recordingDock: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Button {
+                    app.toggleRecording()
+                } label: {
+                    HStack(spacing: 10) {
+                        if app.recordingState == .starting || app.recordingState == .stopping {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: recordButtonIcon)
+                                .font(.system(size: 18, weight: .bold))
+                        }
+                        RecordButtonTitle(
+                            telemetry: app.telemetry,
+                            recordingState: app.recordingState,
+                            mode: app.mode
+                        )
                     }
-                    Text(recordButtonTitle)
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .fill(recordButtonGradient)
+                    )
+                    .shadow(color: recordShadow, radius: 14, y: 5)
                 }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(recordButtonGradient)
-                )
-                .shadow(color: recordShadow, radius: 16, y: 6)
+                .buttonStyle(.plain)
+                .disabled(recordButtonDisabled)
+                .opacity(recordButtonDisabled ? 0.55 : 1)
+
+                if app.recordingState == .recording || app.recordingState == .paused {
+                    Button {
+                        app.togglePause()
+                    } label: {
+                        Label(
+                            app.recordingState == .paused ? "Resume" : "Pause",
+                            systemImage: app.recordingState == .paused ? "play.fill" : "pause.fill"
+                        )
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 13)
+                        .frame(height: 46)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color.white.opacity(0.11))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(recordButtonDisabled)
-            .opacity(recordButtonDisabled ? 0.55 : 1)
-            .keyboardShortcut(.space, modifiers: [])
+
+            if app.recordingState == .paused {
+                HStack {
+                    Spacer()
+                    Label("Paused", systemImage: "pause.circle.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            footerStatus
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .background(
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .overlay(Color(red: 0.07, green: 0.08, blue: 0.11).opacity(0.82))
+        )
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 1)
         }
     }
 
@@ -451,9 +514,9 @@ struct ContentView: View {
                     .foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else if let statusMessage = app.statusMessage {
-                Label(statusMessage, systemImage: "checkmark.circle.fill")
+                Label(statusMessage, systemImage: footerStatusIcon)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(footerStatusColor)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 Text("Recordings save to ~/Movies/StreamCap")
@@ -465,50 +528,22 @@ struct ContentView: View {
         .padding(.bottom, 8)
     }
 
-    private var preflightSummaryTitle: String {
-        if app.mixedAudioIsClipping
-            || app.microphoneHealth == .clipping
-            || app.systemAudioHealth == .clipping
-        {
-            return "Audio clipping"
-        }
-        if storagePreflightState == .checking || microphonePreflightState == .checking {
-            return "Checking…"
-        }
-        if !app.canStartRecording
-            || screenPreflightState == .error
-            || (app.mode == .streaming && cameraPreflightState == .error)
-        {
-            return "Setup needed"
-        }
-        if storagePreflightState == .warning { return "Low storage" }
-        if microphonePreflightState == .muted { return "Mic muted" }
-        if microphonePreflightState == .warning || microphonePreflightState == .error {
-            return "Check audio"
-        }
-        if app.recordingState == .recording,
-           app.capturesSystemAudio,
-           app.systemAudioHealth == .silent
-        {
-            return "Check audio"
-        }
-        return "Ready"
-    }
-
-    private var preflightSummaryIcon: String {
-        switch preflightSummaryTitle {
-        case "Ready": return "checkmark.circle.fill"
-        case "Checking…": return "ellipsis.circle.fill"
-        default: return "exclamationmark.triangle.fill"
+    private var footerStatusIcon: String {
+        switch app.recordingState {
+        case .countingDown: return "timer"
+        case .starting, .stopping: return "hourglass"
+        case .recording: return "record.circle.fill"
+        case .paused: return "pause.circle.fill"
+        case .idle, .failed: return "checkmark.circle.fill"
         }
     }
 
-    private var preflightSummaryColor: Color {
-        switch preflightSummaryTitle {
-        case "Ready": return .green
-        case "Checking…": return .cyan
-        case "Audio clipping": return .red
-        default: return .orange
+    private var footerStatusColor: Color {
+        switch app.recordingState {
+        case .paused: return .orange
+        case .countingDown: return .yellow
+        case .recording: return .red.opacity(0.85)
+        case .idle, .starting, .stopping, .failed: return .white.opacity(0.6)
         }
     }
 
@@ -520,32 +555,6 @@ struct ContentView: View {
     private var screenPreflightDetail: String {
         guard app.permissions.screenGranted else { return "Screen recording permission required" }
         return app.selectedDisplay.map { "\($0.name) ready" } ?? "No display available"
-    }
-
-    private var microphonePreflightState: PreflightIndicator {
-        guard app.permissions.microphoneGranted, app.selectedMic != nil else { return .error }
-        switch app.microphoneHealth {
-        case .healthy: return .ready
-        case .listening: return .checking
-        case .inactive: return .muted
-        case .silent: return .warning
-        case .clipping: return .error
-        case .unavailable: return .error
-        }
-    }
-
-    private var microphonePreflightDetail: String {
-        guard app.permissions.microphoneGranted else { return "Microphone permission required" }
-        guard let mic = app.selectedMic else { return "Selected microphone is unavailable" }
-        if let error = app.preflightMicError { return error }
-        switch app.microphoneHealth {
-        case .inactive: return "\(mic.name) is muted"
-        case .listening: return "Listening to \(mic.name)…"
-        case .healthy: return "\(mic.name) · signal detected"
-        case .silent: return "\(mic.name) · no signal detected"
-        case .clipping: return "\(mic.name) · input is clipping"
-        case .unavailable: return "\(mic.name) · no input received"
-        }
     }
 
     private var cameraPreflightState: PreflightIndicator {
@@ -566,39 +575,49 @@ struct ContentView: View {
         return .ready
     }
 
+    private var configurationLocked: Bool {
+        app.recordingState.isActive
+    }
+
     private var recordButtonDisabled: Bool {
         switch app.recordingState {
         case .starting, .stopping:
             return true
         case .idle, .failed:
             return !app.canStartRecording
-        case .recording:
+        case .countingDown, .recording, .paused:
             return false
         }
     }
 
-    private var recordButtonTitle: String {
+    private var recordButtonIcon: String {
         switch app.recordingState {
-        case .idle, .failed:
-            return app.mode == .streaming ? "Start Stream Recording" : "Start Screen Recording"
-        case .starting:
-            return "Starting…"
-        case .recording:
-            return "Stop · \(formatElapsed(app.elapsed))"
-        case .stopping:
-            return "Saving…"
+        case .countingDown:
+            return "xmark.circle.fill"
+        case .recording, .paused:
+            return "stop.fill"
+        case .idle, .starting, .stopping, .failed:
+            return "record.circle.fill"
         }
     }
 
     private var recordButtonGradient: LinearGradient {
-        if app.recordingState == .recording {
+        switch app.recordingState {
+        case .recording, .paused:
             return LinearGradient(colors: [Color.red.opacity(0.95), Color.orange.opacity(0.85)], startPoint: .leading, endPoint: .trailing)
+        case .countingDown:
+            return LinearGradient(colors: [Color.orange.opacity(0.95), Color.yellow.opacity(0.75)], startPoint: .leading, endPoint: .trailing)
+        case .idle, .starting, .stopping, .failed:
+            return LinearGradient(colors: [Color.cyan.opacity(0.95), Color.blue.opacity(0.85)], startPoint: .leading, endPoint: .trailing)
         }
-        return LinearGradient(colors: [Color.cyan.opacity(0.95), Color.blue.opacity(0.85)], startPoint: .leading, endPoint: .trailing)
     }
 
     private var recordShadow: Color {
-        app.recordingState == .recording ? Color.red.opacity(0.35) : Color.cyan.opacity(0.3)
+        switch app.recordingState {
+        case .recording, .paused: return Color.red.opacity(0.35)
+        case .countingDown: return Color.orange.opacity(0.3)
+        case .idle, .starting, .stopping, .failed: return Color.cyan.opacity(0.3)
+        }
     }
 
     private func granted(_ kind: PermissionKind) -> Bool {
@@ -638,13 +657,6 @@ struct ContentView: View {
         }
     }
 
-    private func formatElapsed(_ t: TimeInterval) -> String {
-        let total = Int(t)
-        let m = total / 60
-        let s = total % 60
-        return String(format: "%02d:%02d", m, s)
-    }
-
     private var aspectLabel: String {
         let r = app.cameraManager.aspectRatio
         if abs(r - 16.0 / 9.0) < 0.05 { return "16:9" }
@@ -682,27 +694,61 @@ struct ContentView: View {
 // MARK: - Pieces
 
 private struct LiveBadge: View {
-    let elapsed: TimeInterval
+    @ObservedObject var telemetry: RecordingTelemetry
+    let isPaused: Bool
 
     var body: some View {
         HStack(spacing: 6) {
-            Circle()
-                .fill(Color.red)
-                .frame(width: 7, height: 7)
-                .shadow(color: .red.opacity(0.8), radius: 4)
+            Image(systemName: isPaused ? "pause.fill" : "circle.fill")
+                .font(.system(size: isPaused ? 8 : 7, weight: .bold))
+                .foregroundStyle(isPaused ? Color.orange : Color.red)
+                .shadow(color: badgeColor.opacity(0.8), radius: 4)
             Text(timeString)
                 .font(.system(size: 12, weight: .bold, design: .monospaced))
                 .foregroundStyle(.white)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Capsule().fill(Color.red.opacity(0.2)))
-        .overlay(Capsule().strokeBorder(Color.red.opacity(0.45), lineWidth: 1))
+        .background(Capsule().fill(badgeColor.opacity(0.2)))
+        .overlay(Capsule().strokeBorder(badgeColor.opacity(0.45), lineWidth: 1))
+        .accessibilityLabel(isPaused ? "Recording paused" : "Recording")
+        .accessibilityValue(timeString)
+    }
+
+    private var badgeColor: Color {
+        isPaused ? .orange : .red
     }
 
     private var timeString: String {
-        let total = Int(elapsed)
+        let total = Int(telemetry.elapsed)
         return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+}
+
+private struct RecordButtonTitle: View {
+    @ObservedObject var telemetry: RecordingTelemetry
+    let recordingState: RecordingState
+    let mode: CaptureMode
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 15, weight: .bold, design: .rounded))
+    }
+
+    private var title: String {
+        switch recordingState {
+        case .idle, .failed:
+            return mode == .streaming ? "Start Stream Recording" : "Start Screen Recording"
+        case .countingDown(let remaining):
+            return "Cancel · Starting in \(remaining)"
+        case .starting:
+            return "Starting…"
+        case .recording, .paused:
+            let total = Int(telemetry.elapsed)
+            return String(format: "Stop · %02d:%02d", total / 60, total % 60)
+        case .stopping:
+            return "Saving…"
+        }
     }
 }
 
@@ -746,6 +792,7 @@ private enum PreflightIndicator {
     case warning
     case error
     case muted
+    case paused
 
     var color: Color {
         switch self {
@@ -754,6 +801,7 @@ private enum PreflightIndicator {
         case .warning: return .orange
         case .error: return .red
         case .muted: return .secondary
+        case .paused: return .orange
         }
     }
 
@@ -764,6 +812,7 @@ private enum PreflightIndicator {
         case .warning: return "exclamationmark.triangle.fill"
         case .error: return "xmark.circle.fill"
         case .muted: return "speaker.slash.circle.fill"
+        case .paused: return "pause.circle.fill"
         }
     }
 }
@@ -796,6 +845,160 @@ private struct PreflightRow: View {
     }
 }
 
+private struct RecordingAudioCard: View {
+    @ObservedObject var telemetry: RecordingTelemetry
+    @Binding var systemGain: Double
+    @Binding var micGain: Double
+    @Binding var capturesSystemAudio: Bool
+    let canToggleSystemAudio: Bool
+    let isPaused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("AUDIO MIX")
+                .font(.system(size: 10, weight: .bold, design: .rounded))
+                .tracking(1.1)
+                .foregroundStyle(.white.opacity(0.4))
+
+            GainSlider(
+                title: "System audio",
+                icon: "speaker.wave.2.fill",
+                value: $systemGain,
+                level: telemetry.systemAudioLevel,
+                health: telemetry.systemAudioHealth,
+                tint: .cyan,
+                enabled: $capturesSystemAudio,
+                canToggleEnabled: canToggleSystemAudio,
+                isPaused: isPaused
+            )
+
+            GainSlider(
+                title: "Microphone",
+                icon: "mic.fill",
+                value: $micGain,
+                level: telemetry.microphoneLevel,
+                health: telemetry.microphoneHealth,
+                tint: .pink,
+                enabled: .constant(true),
+                canToggleEnabled: true,
+                isPaused: isPaused
+            )
+
+            if telemetry.mixedAudioIsClipping {
+                Label("Combined audio is clipping. Lower one or both gains.", systemImage: "waveform.badge.exclamationmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.red)
+            }
+
+            Text("Meters show the recorded signal after gain. Set either source to 0 to mute it; changes apply live.")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+        }
+        .cardStyle()
+    }
+}
+
+private struct LivePreflightSummary: View {
+    @ObservedObject var telemetry: RecordingTelemetry
+    let canStartRecording: Bool
+    let storageState: PreflightIndicator
+    let isPaused: Bool
+    let isRecording: Bool
+    let capturesSystemAudio: Bool
+
+    var body: some View {
+        Label(title, systemImage: icon)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(color)
+    }
+
+    private var title: String {
+        if telemetry.mixedAudioIsClipping
+            || telemetry.microphoneHealth == .clipping
+            || telemetry.systemAudioHealth == .clipping
+        {
+            return "Audio clipping"
+        }
+        if isPaused { return "Paused" }
+        if storageState == .checking || telemetry.microphoneHealth == .listening {
+            return "Checking…"
+        }
+        if !canStartRecording { return "Setup needed" }
+        if storageState == .warning { return "Low storage" }
+        if telemetry.microphoneHealth == .inactive { return "Mic muted" }
+        if telemetry.microphoneHealth == .silent || telemetry.microphoneHealth == .unavailable {
+            return "Check audio"
+        }
+        if isRecording, capturesSystemAudio, telemetry.systemAudioHealth == .silent {
+            return "Check audio"
+        }
+        return "Ready"
+    }
+
+    private var icon: String {
+        switch title {
+        case "Ready": return "checkmark.circle.fill"
+        case "Paused": return "pause.circle.fill"
+        case "Checking…": return "ellipsis.circle.fill"
+        default: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var color: Color {
+        switch title {
+        case "Ready": return .green
+        case "Paused": return .orange
+        case "Checking…": return .cyan
+        case "Audio clipping": return .red
+        default: return .orange
+        }
+    }
+}
+
+private struct LiveMicrophonePreflightRow: View {
+    @ObservedObject var telemetry: RecordingTelemetry
+    let microphoneGranted: Bool
+    let microphoneName: String?
+    let preflightError: String?
+    let isPaused: Bool
+
+    var body: some View {
+        PreflightRow(
+            icon: "mic.fill",
+            title: "Microphone",
+            detail: detail,
+            state: state
+        )
+    }
+
+    private var state: PreflightIndicator {
+        guard microphoneGranted, microphoneName != nil else { return .error }
+        if isPaused { return .paused }
+        switch telemetry.microphoneHealth {
+        case .healthy: return .ready
+        case .listening: return .checking
+        case .inactive: return .muted
+        case .silent: return .warning
+        case .clipping, .unavailable: return .error
+        }
+    }
+
+    private var detail: String {
+        guard microphoneGranted else { return "Microphone permission required" }
+        guard let microphoneName else { return "Selected microphone is unavailable" }
+        if isPaused { return "\(microphoneName) · monitoring paused" }
+        if let preflightError { return preflightError }
+        switch telemetry.microphoneHealth {
+        case .inactive: return "\(microphoneName) is muted"
+        case .listening: return "Listening to \(microphoneName)…"
+        case .healthy: return "\(microphoneName) · signal detected"
+        case .silent: return "\(microphoneName) · no signal detected"
+        case .clipping: return "\(microphoneName) · input is clipping"
+        case .unavailable: return "\(microphoneName) · no input received"
+        }
+    }
+}
+
 private struct GainSlider: View {
     let title: String
     let icon: String
@@ -804,6 +1007,8 @@ private struct GainSlider: View {
     let health: AudioSignalHealth
     let tint: Color
     @Binding var enabled: Bool
+    let canToggleEnabled: Bool
+    let isPaused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -823,6 +1028,7 @@ private struct GainSlider: View {
                         .toggleStyle(.switch)
                         .labelsHidden()
                         .scaleEffect(0.8)
+                        .disabled(!canToggleEnabled)
                         .accessibilityLabel("Capture system audio")
                 }
             }
@@ -837,7 +1043,7 @@ private struct GainSlider: View {
     }
 
     private var meterEnabled: Bool {
-        enabled && value > 0.001 && health != .inactive
+        !isPaused && enabled && value > 0.001 && health != .inactive
     }
 
     private var percentLabel: String {
@@ -846,6 +1052,7 @@ private struct GainSlider: View {
     }
 
     private var healthLabel: String {
+        if isPaused { return "Paused" }
         if title == "System audio", !enabled { return "Off" }
         switch health {
         case .inactive: return title == "System audio" ? "During recording" : "Muted"
@@ -858,6 +1065,7 @@ private struct GainSlider: View {
     }
 
     private var healthColor: Color {
+        if isPaused { return .orange }
         switch health {
         case .healthy: return .green
         case .listening: return .cyan
@@ -900,7 +1108,7 @@ private struct AudioMeter: View {
             }
         }
         .frame(height: 7)
-        .animation(.linear(duration: 0.06), value: level)
+        .animation(.linear(duration: 0.1), value: level)
         .accessibilityElement()
         .accessibilityLabel("Live audio level")
         .accessibilityValue(accessibilityLevel)

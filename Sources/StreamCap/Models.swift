@@ -45,7 +45,7 @@ enum CaptureQuality: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .native: return "Full display pixels"
         case .ultra: return "Max 2560 on long edge"
-        case .high: return "Max 1920 on long edge"
+        case .high: return "Recommended balance of quality and CPU use"
         case .medium: return "Max 1280 on long edge"
         case .low: return "Max 960 on long edge"
         }
@@ -88,17 +88,44 @@ enum CaptureQuality: String, CaseIterable, Identifiable, Sendable {
 
 enum RecordingState: Equatable {
     case idle
+    case countingDown(Int)
     case starting
     case recording
+    case paused
     case stopping
     case failed(String)
 
     var isActive: Bool {
         switch self {
-        case .starting, .recording, .stopping:
+        case .countingDown, .starting, .recording, .paused, .stopping:
             return true
-        default:
+        case .idle, .failed:
             return false
+        }
+    }
+
+    var isCapturing: Bool {
+        switch self {
+        case .recording, .paused, .stopping:
+            return true
+        case .idle, .countingDown, .starting, .failed:
+            return false
+        }
+    }
+}
+
+enum CountdownDuration: Int, CaseIterable, Identifiable {
+    case off = 0
+    case threeSeconds = 3
+    case fiveSeconds = 5
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: return "Off"
+        case .threeSeconds: return "3 seconds"
+        case .fiveSeconds: return "5 seconds"
         }
     }
 }

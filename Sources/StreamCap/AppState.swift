@@ -41,11 +41,13 @@ final class AppState: ObservableObject {
     private let countdownOverlay = CountdownOverlayController()
     private let recorder = ScreenRecorder()
     private lazy var preflightMicMonitor = PreflightMicMonitor(
-        onLevel: { [weak self] sample in
-            Task { @MainActor in self?.receiveAudioLevel(.preflightMicrophone, sample: sample) }
+        onLevel: { sample in
+            Task { @MainActor [weak self] in
+                self?.receiveAudioLevel(.preflightMicrophone, sample: sample)
+            }
         },
-        onError: { [weak self] error in
-            Task { @MainActor in
+        onError: { error in
+            Task { @MainActor [weak self] in
                 self?.preflightMicError = error.localizedDescription
                 self?.telemetry.microphoneHealth = .unavailable
             }
@@ -151,8 +153,8 @@ final class AppState: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
-        recorder.onError = { [weak self] error in
-            Task { @MainActor in
+        recorder.onError = { error in
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 // Mic open failures are warnings; stream stop errors end the recording.
                 let message = error.localizedDescription
@@ -171,13 +173,13 @@ final class AppState: ObservableObject {
                 }
             }
         }
-        recorder.onAudioLevel = { [weak self] source, sample in
-            Task { @MainActor in
+        recorder.onAudioLevel = { source, sample in
+            Task { @MainActor [weak self] in
                 self?.receiveAudioLevel(source, sample: sample)
             }
         }
-        recorder.onMixedAudioClipping = { [weak self] in
-            Task { @MainActor in
+        recorder.onMixedAudioClipping = {
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.mixedAudioClippingUntil = Date().addingTimeInterval(2)
                 self.telemetry.mixedAudioIsClipping = true
@@ -221,9 +223,15 @@ final class AppState: ObservableObject {
             }
             .store(in: &cancellables)
 
+        // Xcode 15 and newer SDKs import these AVFoundation constants under
+        // different Swift names, so use their stable notification names.
         let deviceChanges = Publishers.Merge(
-            NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification),
-            NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)
+            NotificationCenter.default.publisher(
+                for: Notification.Name("AVCaptureDeviceWasConnectedNotification")
+            ),
+            NotificationCenter.default.publisher(
+                for: Notification.Name("AVCaptureDeviceWasDisconnectedNotification")
+            )
         )
         deviceChanges
             .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
@@ -580,8 +588,8 @@ final class AppState: ObservableObject {
         timer?.invalidate()
         // The displayed time has second precision; updating once per second avoids
         // relaying out the dock four times as often for no visible benefit.
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            Task { @MainActor [weak self] in
                 self?.updateElapsedTime()
             }
         }
@@ -680,8 +688,8 @@ final class AppState: ObservableObject {
 
     private func startMeterTimer() {
         meterTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+        let timer = Timer(timeInterval: 0.5, repeats: true) { _ in
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 let now = Date()
                 self.updateAudioHealth(at: now)

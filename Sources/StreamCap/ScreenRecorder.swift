@@ -832,9 +832,7 @@ extension ScreenRecorder: SCStreamOutput, SCStreamDelegate {
             appendVideo(sampleBuffer: sampleBuffer)
         case .audio:
             handleSystemAudio(sampleBuffer)
-        case .microphone:
-            break
-        @unknown default:
+        default:
             break
         }
     }

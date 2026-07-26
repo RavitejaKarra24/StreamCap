@@ -1,3 +1,4 @@
+lessons.md
 .build/
 .swiftpm/
 *.app
@@ -12,3 +13,4 @@ recordings/
 **/keychain-password
 **/*CodeSigning.keychain
 **/*.p12
+

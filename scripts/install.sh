@@ -1,5 +1,6 @@
-#!/bin/zsh
-# Build (release) and install StreamCap into ~/Applications.
+#!/usr/bin/env bash
+# Backward-compatible installer entry point. Prefer ./install.sh from the repository root.
 set -euo pipefail
+
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-STREAMCAP_INSTALL=1 exec "$ROOT_DIR/scripts/build-app.sh" release
+exec "$ROOT_DIR/install.sh"

@@ -1,0 +1,15 @@
+name: Validate macOS app
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-app:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and validate the packaged app
+        run: STREAMCAP_INSTALL=0 ./scripts/build-app.sh release
+      - name: Confirm the packaged icon is present
+        run: test -f .build/release/StreamCap.app/Contents/Resources/AppIcon.icns

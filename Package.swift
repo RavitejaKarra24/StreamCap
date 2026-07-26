@@ -10,6 +10,8 @@ let package = Package(
             path: "Sources/StreamCap",
             exclude: [
                 "Info.plist",
+                // The app bundle script copies this independently of SwiftPM resources.
+                "Resources",
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),

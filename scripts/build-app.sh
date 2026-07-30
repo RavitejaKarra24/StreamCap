@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Build StreamCap from source, validate the finished app bundle, and optionally install it.
-# A stable local signing identity helps macOS retain TCC permissions across local rebuilds.
+#
+# Two signing modes:
+#   local (default) — a stable per-machine identity, so macOS retains TCC permissions
+#                     (Screen, Camera, Microphone) across local rebuilds.
+#   adhoc           — `codesign --sign -`, the portable signature used for the
+#                     downloadable zip. See scripts/package-zip.sh.
 set -euo pipefail
 
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:$PATH"
@@ -8,6 +13,7 @@ export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:$PATH"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIGURATION="${1:-release}"
 INSTALL="${STREAMCAP_INSTALL:-1}"
+SIGN_MODE="${STREAMCAP_SIGN_MODE:-local}"
 INSTALL_DIR="${STREAMCAP_INSTALL_DIR:-$HOME/Applications}"
 APP_NAME="StreamCap.app"
 BUNDLE_ID="com.streamcap.app"
@@ -43,6 +49,14 @@ stop_installed_app() {
   exit 1
 }
 
+case "$SIGN_MODE" in
+  local | adhoc) ;;
+  *)
+    echo "ERROR: STREAMCAP_SIGN_MODE must be 'local' or 'adhoc' (got '$SIGN_MODE')." >&2
+    exit 1
+    ;;
+esac
+
 require_tool xcrun
 require_tool swift
 require_tool codesign
@@ -77,18 +91,29 @@ BIN_DIR="$(swift build "${build_args[@]}" --show-bin-path)"
 STAGE_DIR="$ROOT_DIR/.build/$CONFIGURATION/$APP_NAME"
 CONTENTS_DIR="$STAGE_DIR/Contents"
 
-echo "→ Resolving stable signing identity…"
-SIGN_IDENTITY="$("$ROOT_DIR/scripts/ensure-identity.sh")"
-echo "→ Signing identity: $SIGN_IDENTITY"
+# Signatures nest inside-out, so any nested bundle would have to be signed before the
+# outer .app. StreamCap has none: the executable is a single binary and the icon is a
+# plain resource file, so signing the bundle once is sufficient.
+sign_args=(--force --deep --identifier "$BUNDLE_ID")
 
-if [[ -f "$KEYCHAIN" && -f "$PASSWORD_FILE" ]]; then
-  /usr/bin/security unlock-keychain -p "$(<"$PASSWORD_FILE")" "$KEYCHAIN" 2>/dev/null || true
-  existing=()
-  while IFS= read -r path; do
-    path="$(printf '%s' "$path" | /usr/bin/sed -E 's/^[[:space:]]*//; s/^"//; s/"$//')"
-    [[ -n "$path" && "$path" != "$KEYCHAIN" ]] && existing+=("$path")
-  done < <(/usr/bin/security list-keychains -d user)
-  /usr/bin/security list-keychains -d user -s "$KEYCHAIN" "${existing[@]}" 2>/dev/null || true
+if [[ "$SIGN_MODE" == "adhoc" ]]; then
+  echo "→ Signing mode: ad-hoc (portable, for distribution)"
+  sign_args+=(--sign - --timestamp=none)
+else
+  echo "→ Resolving stable signing identity…"
+  SIGN_IDENTITY="$("$ROOT_DIR/scripts/ensure-identity.sh")"
+  echo "→ Signing identity: $SIGN_IDENTITY"
+  sign_args+=(--keychain "$KEYCHAIN" --sign "$SIGN_IDENTITY")
+
+  if [[ -f "$KEYCHAIN" && -f "$PASSWORD_FILE" ]]; then
+    /usr/bin/security unlock-keychain -p "$(<"$PASSWORD_FILE")" "$KEYCHAIN" 2>/dev/null || true
+    existing=()
+    while IFS= read -r path; do
+      path="$(printf '%s' "$path" | /usr/bin/sed -E 's/^[[:space:]]*//; s/^"//; s/"$//')"
+      [[ -n "$path" && "$path" != "$KEYCHAIN" ]] && existing+=("$path")
+    done < <(/usr/bin/security list-keychains -d user)
+    /usr/bin/security list-keychains -d user -s "$KEYCHAIN" "${existing[@]}" 2>/dev/null || true
+  fi
 fi
 
 /bin/rm -rf "$STAGE_DIR"
@@ -99,12 +124,7 @@ fi
 /bin/cp "$ICON_PATH" "$CONTENTS_DIR/Resources/AppIcon.icns"
 /usr/bin/printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
-/usr/bin/codesign \
-  --force --deep \
-  --keychain "$KEYCHAIN" \
-  --sign "$SIGN_IDENTITY" \
-  --identifier "$BUNDLE_ID" \
-  "$STAGE_DIR"
+/usr/bin/codesign "${sign_args[@]}" "$STAGE_DIR"
 verify_bundle "$STAGE_DIR"
 
 echo "→ Staged and verified: $STAGE_DIR"
@@ -123,12 +143,7 @@ if [[ "$INSTALL" == "1" ]]; then
     /usr/bin/ditto "$STAGE_DIR" "$DEST"
   fi
 
-  /usr/bin/codesign \
-    --force --deep \
-    --keychain "$KEYCHAIN" \
-    --sign "$SIGN_IDENTITY" \
-    --identifier "$BUNDLE_ID" \
-    "$DEST"
+  /usr/bin/codesign "${sign_args[@]}" "$DEST"
   verify_bundle "$DEST"
 
   /usr/bin/xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
@@ -137,7 +152,7 @@ if [[ "$INSTALL" == "1" ]]; then
 
   echo ""
   echo "Installed and verified: $DEST"
-  echo "Authority: $(/usr/bin/codesign -dv "$DEST" 2>&1 | /usr/bin/awk -F= '/Authority=/ {print $2; exit}')"
+  echo "Signed by: $(/usr/bin/codesign -dv "$DEST" 2>&1 | /usr/bin/awk -F= '/^Authority=/ {print $2; found=1; exit} END {if (!found) print "ad-hoc"}')"
   echo "Open with:  open \"$DEST\""
   echo ""
   echo "Launch this installed copy so macOS can associate its permissions with the stable app identity."

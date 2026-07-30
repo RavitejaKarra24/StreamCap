@@ -1,3 +1,4 @@
+for_everyday_people.md
 lessons.md
 .build/
 .swiftpm/
@@ -9,6 +10,10 @@ clang-cache/
 swiftpm-cache/
 Movies/
 recordings/
+
+# The downloadable build is committed on purpose: it lives at the repo root,
+# outside the ignored .build/ directory. Keep it tracked.
+!/StreamCap.zip
 # Signing / local secrets
 **/keychain-password
 **/*CodeSigning.keychain

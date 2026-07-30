@@ -1,103 +1,150 @@
 # StreamCap
 
-A native macOS screen recorder with independent system/microphone audio controls and a movable, streaming-style camera tile.
+StreamCap records your Mac screen with your voice, your computer's sound, and — if you want one — a movable camera tile in the corner, the way streamers and tutorial makers do it. Recordings save as MP4 files you can upload anywhere.
 
-StreamCap is **source-distributed**: it builds and installs locally, so no paid Apple Developer account, downloaded binary, or Gatekeeper workaround is required.
+- **Just want to use it?** Read [Install and use](#install-and-use).
+- **Want to read or change the code?** Read [For developers](#for-developers).
 
-## Features
+Requirements: macOS 14 or later.
 
-| Mode | What you get |
-|---|---|
-| **Screen** | Full-display capture with independent system and mic levels |
-| **Stream + Cam** | Screen capture plus a draggable, software-composited camera tile |
+---
 
-- Live system/mic dB meters, silence/clipping warnings, and preflight checks
-- Configurable countdown and pause/resume without timeline gaps
-- 1080p / 24 fps default profile, encoded as H.264 MP4
-- Circle, rounded, or square camera tiles with resize and mirror controls
-- Controls are excluded from the recorded video
-- Recordings save to `~/Movies/StreamCap`
+# Install and use
 
-## Requirements
+## What you'll need to know first
 
-- macOS 14 or later
-- Xcode Command Line Tools (free): `xcode-select --install`
-- On first use: **Screen & System Audio Recording**, **Microphone**, and—when using Stream + Cam—**Camera** permission
+StreamCap is free and the download is not signed with a paid Apple certificate, so **the first time you open it, macOS will show a security warning.** This is expected. It means the app has not paid for Apple's notarization service, not that anything is wrong with it. Steps 3 through 6 below walk you through it.
 
-StreamCap processes capture data locally and writes only the recordings you create. It does not upload screen, camera, or audio data.
+**You only do this once.** After the first launch, StreamCap opens like any other app.
 
-## Install from source
+## Install
+
+1. **Download the app.** [Download StreamCap.zip](https://github.com/RavitejaKarra24/StreamCap/raw/main/StreamCap.zip). Your browser saves it to your Downloads folder.
+
+2. **Unzip it and move it.** Double-click `StreamCap.zip` to unzip it. Drag the resulting **StreamCap** icon into your **Applications** folder.
+
+3. **Try to open it.** Double-click **StreamCap** in Applications. A dialog appears saying macOS could not verify the app is free of malware. This is the expected warning. Click **Done**.
+
+   > On macOS 14 (Sonoma) the wording is slightly different — "cannot be opened because Apple cannot check it for malicious software" — and the button is **OK**. The rest of the steps are the same.
+
+4. **Open System Settings** from the Apple menu in the top-left corner of your screen, and click **Privacy & Security** in the sidebar.
+
+5. **Scroll to the bottom** of that page, to the **Security** section. You'll see a line saying *"StreamCap" was blocked to protect your Mac.* Click **Open Anyway** next to it.
+
+   > If **Open Anyway** isn't there, go back and try opening StreamCap once more (step 3), then return here. The button only appears for a short while after a blocked launch attempt.
+
+6. **Confirm.** Enter your Mac password or use Touch ID, then click **Open Anyway** in the final dialog. StreamCap opens.
+
+That's it. From now on, you open StreamCap by double-clicking it like anything else.
+
+## Give it permission to record
+
+The first time you record, macOS asks for permission. Click **Allow** on each prompt, or use the **Permissions** section inside StreamCap, which shows what's still needed and has an **Allow** button for each.
+
+- **Screen & System Audio Recording** — required. Captures your display and your Mac's sound.
+- **Microphone** — required to record your voice.
+- **Camera** — only needed if you use the camera tile.
+
+If you approve a permission while StreamCap is open, quit and reopen it so the change takes effect.
+
+## Record something
+
+1. Open **StreamCap**. Its window appears with the app icon in your Dock.
+2. Under **Mode**, pick **Screen** (screen and audio only) or **Stream + Cam** (adds the camera tile).
+3. Under **Capture source**, choose your **Display**, **Microphone**, and — in Stream + Cam — your **Camera**.
+4. Check the **Preflight** section: speak normally and confirm the meter moves. This catches a muted or wrong microphone before you record instead of after.
+5. Set your **system** and **mic** levels in the audio mix. Set either to 0 to mute it. You can change these while recording.
+6. In **Stream + Cam**, drag the floating camera tile wherever you want it on screen. Only the clean tile is recorded — no window edges, and none of StreamCap's own controls appear in the video.
+7. Click **Start Screen Recording** (or **Start Stream Recording**). A countdown runs, then recording begins.
+8. Use **Pause** / **Resume** any time, and click **Stop** when you're done.
+9. Click **Open Movies/StreamCap** to find your file, or look in your **Movies** folder, in the **StreamCap** folder inside it.
+
+## Updating
+
+Download the zip again from the link in step 1 and replace the copy in your Applications folder. Quit StreamCap first.
+
+After an update, macOS may ask for screen, microphone, or camera permission again. That's a side effect of the app not having a paid Apple certificate — each new build looks like a slightly different app to the system. Approve the prompts again and carry on.
+
+You will not have to repeat the **Open Anyway** steps for an app you have already opened once, unless you rename or move it.
+
+## Uninstalling
+
+1. Quit StreamCap.
+2. Drag **StreamCap** from your Applications folder to the Trash.
+3. To also remove its permissions: **System Settings > Privacy & Security**, then look under **Screen & System Audio Recording**, **Microphone**, and **Camera**, and remove StreamCap from each list.
+
+Your recordings live in your **Movies** folder, in the **StreamCap** folder. Uninstalling does not touch them; delete that folder yourself if you want them gone.
+
+## Privacy
+
+StreamCap does everything on your Mac. Nothing about your screen, camera, microphone, or recordings is uploaded anywhere — the app has no accounts, no analytics, and no network features at all. The only thing it writes is the MP4 files you record, into your Movies folder.
+
+## If something goes wrong
+
+- **Nothing happens when I double-click it.** You are probably still at the security warning — go back to step 3 above and work through to step 6.
+- **"Open Anyway" isn't in System Settings.** Try opening StreamCap once more, then look again. The button only appears for a short while after a blocked launch.
+- **The recording has no sound from my voice.** Check the mic level isn't at 0, and check the Preflight meter moves when you talk. If it doesn't, pick a different **Microphone** in Capture source.
+- **The recording has no sound from my Mac.** Check the system level isn't at 0, and that **Screen & System Audio Recording** permission is allowed.
+- **It's asking for permission again after I updated.** Expected — see [Updating](#updating). Approve the prompts.
+- **The camera tile doesn't show up.** Make sure Mode is **Stream + Cam**, a camera is selected, and Camera permission is allowed.
+- **The audio sounds distorted.** StreamCap warns you when the combined audio is clipping. Lower the system level, the mic level, or both.
+- **Recording is heavy on the fan and battery.** Native resolution and 60 fps both cost a lot. The default 1080p at 24 fps is much lighter.
+
+---
+
+# For developers
+
+## Build and run
 
 ```sh
+# Prerequisite: Xcode Command Line Tools — xcode-select --install
 git clone https://github.com/RavitejaKarra24/StreamCap.git
 cd StreamCap
 ./install.sh
 ```
 
-The installer builds the release app, assembles a valid bundle with its icon, signs it with a stable local identity, verifies the final bundle, installs it at `~/Applications/StreamCap.app`, and opens it. It never uses `sudo` or changes Gatekeeper globally.
+`install.sh` builds a release bundle, signs it with a stable per-machine identity, verifies it, installs it to `~/Applications/StreamCap.app`, and opens it. It never uses `sudo` and never changes Gatekeeper settings globally.
 
-If the Command Line Tools are missing, run:
+A locally built app is never quarantined, so you will not see the security prompt that the [Install and use](#install-and-use) section describes. To see what users see, download the zip from GitHub.
 
-```sh
-xcode-select --install
-```
-
-### Why local builds instead of a downloadable app?
-
-A downloaded macOS app needs a paid Developer ID signature and notarization for the normal Gatekeeper experience. Building from this repository creates the executable on your Mac; the installer scopes quarantine removal to that locally built app only.
-
-## First-run permissions
-
-When macOS prompts, allow the requested capability. You can also manage permissions in **System Settings → Privacy & Security**:
-
-- **Screen & System Audio Recording** — captures the chosen display and system audio
-- **Microphone** — records narration at the selected input level
-- **Camera** — supplies the optional on-video camera tile
-
-Permissions are associated with the installed app’s bundle identifier, location, and local signing identity. Rebuilds normally retain approvals, but a material app change can cause macOS to request permission again.
-
-## Usage
-
-1. Open `~/Applications/StreamCap.app`.
-2. Pick **Screen** or **Stream + Cam**.
-3. Select a display, microphone, and (if applicable) camera.
-4. Confirm the preflight meter sees your microphone, then set system and mic levels.
-5. In Stream mode, drag the camera tile to its recording position.
-6. Start recording. Use the on-screen controls to pause/resume or stop.
-7. Find finished MP4s in `~/Movies/StreamCap`.
-
-## Update, launch, and uninstall
+## Everyday commands
 
 ```sh
-# Update from your existing checkout
-git pull --ff-only
-./install.sh
+# Build and validate the bundle without installing it
+STREAMCAP_INSTALL=0 ./scripts/build-app.sh release
+open .build/release/StreamCap.app
 
-# Launch the stable installed copy
-open "$HOME/Applications/StreamCap.app"
+# Regenerate the downloadable zip at the repo root
+./scripts/package-zip.sh
 
-# Uninstall
-pkill -x StreamCap 2>/dev/null || true
-rm -rf "$HOME/Applications/StreamCap.app"
-```
-
-## Development
-
-```sh
-# Build, package, and validate without installing
-STREAMCAP_INSTALL=0 ./scripts/build-app.sh debug
-open .build/debug/StreamCap.app
-
-# Rebuild the committed application icon, if its source changes
+# Rebuild the committed app icon after changing its source
 ./scripts/build-icon.sh
 
-# Run the package’s Swift build
+# Plain SwiftPM build
 swift build
 ```
 
-The CI workflow packages and verifies the final `.app`, rather than only compiling the Swift executable.
+## Distribution model
 
-### Architecture
+StreamCap ships as an **ad-hoc signed zip committed at the repo root**, downloadable via `https://github.com/RavitejaKarra24/StreamCap/raw/main/StreamCap.zip`. There is no Developer ID signature, no notarization, no DMG, no Homebrew cask, and no Mac App Store build — all of those require a paid Apple Developer membership. Please don't add notarization steps to the build scripts; they cannot run without credentials this project does not have.
+
+`scripts/package-zip.sh` is the whole pipeline in one command: build, ad-hoc sign, archive with `ditto -c -k --keepParent`, unpack that archive to a temp directory, and re-verify the signature on the unpacked copy. Two details matter:
+
+- **`ditto`, never `zip`.** The `zip` command drops symlinks and extended attributes, which invalidates the code signature. On Apple silicon that produces an app that simply won't launch, with no useful error.
+- **Re-verifying the unpacked archive**, not just the staged bundle, is what catches a broken archive on your machine instead of a stranger's.
+
+Two signing modes exist, selected with `STREAMCAP_SIGN_MODE`:
+
+| Mode | Used by | Why |
+|---|---|---|
+| `local` (default) | `install.sh`, local builds | A stable per-machine identity, so macOS keeps your TCC grants across rebuilds |
+| `adhoc` | `scripts/package-zip.sh` | Portable `codesign --sign -`, the only thing that makes sense on someone else's Mac |
+
+**The committed zip is a build artifact under source control, and git will not tell you it is stale.** Regenerate and commit it in the same change as any user-facing update, and bump `CFBundleShortVersionString` in `Sources/StreamCap/Info.plist` — with no auto-updater, that string is the only way anyone can tell what they're running. CI fails if the committed zip's version doesn't match the source, but it cannot detect a code change you shipped without a version bump.
+
+If the "Open Anyway" friction ever starts costing real users, the migration is additive: buy the membership, swap `--sign -` for a Developer ID identity, add `notarytool submit --wait` and `stapler staple`, and delete the security-warning steps from the README.
+
+## Layout
 
 ```text
 Sources/StreamCap/
@@ -112,15 +159,30 @@ Sources/StreamCap/
   CameraOverlayWindow.swift     Draggable camera preview
   CountdownOverlayWindow.swift  Pre-recording countdown HUD
   Permissions.swift             Screen, camera, and microphone permissions
+  RecordingTelemetry.swift      Live level, duration, and health signals
+  PreflightMicMonitor.swift     Pre-recording microphone confidence check
+  Models.swift                  Capture modes, quality, and tile options
+  Info.plist                    Bundle metadata and usage descriptions
   Resources/AppIcon.icns        Packaged macOS application icon
 scripts/
   build-app.sh                  Bundle assembly, signing, installation, validation
+  package-zip.sh                Builds, archives, and re-verifies the downloadable zip
   build-icon.sh                 Reproducibly renders the ICNS icon
   generate-icon.swift           Vector icon drawing source
+  ensure-identity.sh            Creates the stable local signing identity
+install.sh                      Build, install to ~/Applications, launch
+StreamCap.zip                   The committed download (regenerate, never hand-edit)
 ```
+
+## Architecture
+
+Capture runs through ScreenCaptureKit into an `AVAssetWriter` H.264 MP4 pipeline. System audio arrives on the ScreenCaptureKit stream; microphone audio is captured separately at 48 kHz and mixed through a ring buffer, which is what allows independent live gain on each source. In Stream + Cam mode, camera frames are composited into the screen frames in software rather than recorded as a separate track, so the tile is baked into a single flat MP4. Pause and resume adjust presentation timestamps so the output has no timeline gaps, and StreamCap's own control windows are excluded from the capture.
+
+CI (`.github/workflows/ci.yml`) validates the assembled `.app` rather than only compiling the Swift executable, packages a zip from source, and checks that the committed zip is signed, valid, and version-matched.
 
 ## Limitations
 
-- StreamCap requires macOS 14+ and the protected permissions listed above.
-- Source installs must be rebuilt locally to receive updates.
-- This project does not ship a notarized DMG, Homebrew Cask, or Mac App Store build.
+- macOS 14 or later, and the protected permissions listed above.
+- No auto-updater. Updates are a manual re-download or a rebuild from source.
+- Ad-hoc signatures change between builds, so users may be re-prompted for TCC permissions after an update. This is the strongest practical argument for buying a Developer ID.
+- 1080p at 24 fps is the default profile; native resolution and 60 fps are available but substantially more expensive in CPU and power.

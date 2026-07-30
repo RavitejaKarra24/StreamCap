@@ -13,3 +13,36 @@ jobs:
         run: STREAMCAP_INSTALL=0 ./scripts/build-app.sh release
       - name: Confirm the packaged icon is present
         run: test -f .build/release/StreamCap.app/Contents/Resources/AppIcon.icns
+
+  downloadable-zip:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Package a downloadable zip from source
+        run: ./scripts/package-zip.sh "$RUNNER_TEMP/StreamCap.zip"
+
+      # The committed zip is a build artifact under source control, so git cannot tell
+      # us it is stale. Compare the version inside it against the source Info.plist.
+      - name: Confirm the committed zip is valid and current
+        run: |
+          set -euo pipefail
+          test -f StreamCap.zip || {
+            echo "StreamCap.zip is missing from the repo root. Run ./scripts/package-zip.sh." >&2
+            exit 1
+          }
+
+          work="$(mktemp -d)"
+          /usr/bin/ditto -x -k StreamCap.zip "$work"
+          /usr/bin/codesign --verify --deep --strict --verbose=2 "$work/StreamCap.app"
+
+          committed="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$work/StreamCap.app/Contents/Info.plist")"
+          source_version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - Sources/StreamCap/Info.plist)"
+
+          if [[ "$committed" != "$source_version" ]]; then
+            echo "Committed StreamCap.zip is version $committed but the source is $source_version." >&2
+            echo "Re-run ./scripts/package-zip.sh and commit the result." >&2
+            exit 1
+          fi
+
+          echo "Committed zip is signed, valid, and at version $committed."

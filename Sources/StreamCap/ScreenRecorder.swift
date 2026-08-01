@@ -3,14 +3,22 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import ScreenCaptureKit
+import VideoToolbox
+
+/// What ScreenCaptureKit points at. `SCDisplay` and `SCWindow` are not `Sendable`,
+/// which is why the enclosing configuration is `@unchecked Sendable`.
+enum CaptureTarget: @unchecked Sendable {
+    case display(SCDisplay)
+    case window(SCWindow)
+}
 
 struct RecorderConfiguration: @unchecked Sendable {
-    var display: SCDisplay
+    var target: CaptureTarget
     var excludeWindowIDs: Set<CGWindowID>
-    var includeWindowIDs: Set<CGWindowID>
     var capturesSystemAudio: Bool
     var fps: Int
     var quality: CaptureQuality
+    var codec: VideoCodecOption
     var showsCursor: Bool
     var systemGain: Float
     var micGain: Float
@@ -23,13 +31,26 @@ struct RecorderConfiguration: @unchecked Sendable {
 
 enum ScreenRecorderError: LocalizedError {
     case noDisplay
+    case windowUnavailable
     case writerFailed(String)
+    /// Opening the chosen input failed. Recording continues without it, so the UI
+    /// treats this as a warning instead of a fatal error — matching on a message
+    /// string to decide that was fragile.
+    case microphoneUnavailable(String)
 
     var errorDescription: String? {
         switch self {
         case .noDisplay: return "No display available to capture."
+        case .windowUnavailable: return "That window is no longer open."
         case .writerFailed(let message): return "Could not start the video writer: \(message)"
+        case .microphoneUnavailable(let message): return message
         }
+    }
+
+    /// Whether the recording can keep running after this error.
+    var isRecoverable: Bool {
+        if case .microphoneUnavailable = self { return true }
+        return false
     }
 }
 
@@ -50,11 +71,17 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     private var audioInput: AVAssetWriterInput?
     private var pixelAdaptor: AVAssetWriterInputPixelBufferAdaptor?
 
+    /// Opening a Bluetooth input blocks for a few hundred milliseconds. Doing that on a
+    /// Swift concurrency thread stalls an entire cooperative pool slot, so mic startup
+    /// gets its own thread.
+    private let micStartQueue = DispatchQueue(label: "com.streamcap.recorder.mic-start")
+
     private let micRing = PCMRingBuffer(capacity: 48_000 * 4)
     private lazy var micCapture = MicCapture(ring: micRing)
     private let compositor = FrameCompositor()
 
     private var sessionStarted = false
+    private var didReportWriterFailure = false
     private var isRecording = false
     private var isPaused = false
     private var pauseStartedAtHostTime: CMTime?
@@ -67,7 +94,22 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     private var capturesSystemAudio = true
     private var wantsMic = true
 
+    /// Timer handles are touched from `start`/`stopInternal` (a Task thread) and from
+    /// the stall watchdog (`audioQueue`), so they get their own lock rather than
+    /// riding on `syncQueue`, which the audio callbacks already enter.
+    private let timerLock = NSLock()
     private var micOnlyTimer: DispatchSourceTimer?
+    private var audioStallWatchdog: DispatchSourceTimer?
+
+    /// Set once the SCStream audio callback has been abandoned as the audio clock.
+    /// From then on system buffers only feed the level meter.
+    private var usesSyntheticAudioClock = false
+    private var didReceiveSystemAudio = false
+    /// Where the synthetic (mic-only) audio clock starts. Never `firstSampleTime` by
+    /// assumption: the session is normally opened by the first *video* frame, which
+    /// lands before the first audio buffer, so anchoring there would emit timestamps
+    /// behind audio already written and `AVAssetWriterInput.append` would reject them.
+    private var syntheticClockOrigin: CMTime?
     private var audioFramesWritten: Int64 = 0
     private var audioSampleCount: Int64 = 0
     private var lastSystemLevelEmission: TimeInterval = 0
@@ -82,10 +124,11 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     private var tileLayoutProvider: (() -> FrameCompositor.TileLayout?)?
 
     var onError: ((Error) -> Void)?
-    var onStarted: (() -> Void)?
-    var onStopped: ((URL?) -> Void)?
     var onAudioLevel: (@Sendable (AudioMeterSource, AudioLevelSample) -> Void)?
     var onMixedAudioClipping: (@Sendable () -> Void)?
+    /// Fired once if `AVAssetWriter` fails mid-recording (a full disk is the usual
+    /// cause). Without this the UI keeps showing a running timer over a dead writer.
+    var onWriterFailure: (@Sendable (String) -> Void)?
 
     /// Last successfully opened mic display name (for UI status).
     private(set) var activeMicName: String = ""
@@ -108,47 +151,83 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         _ = await stopInternal(finishWriter: false)
 
         outputURL = config.outputURL
-        systemGain = max(0, config.systemGain)
-        micGain = max(0, config.micGain)
-        capturesSystemAudio = config.capturesSystemAudio
         // Keep the selected mic open even when gain starts at zero so live gain
         // changes can unmute it during the recording.
         wantsMic = config.selectedMicID != nil
         micCapture.gain = 1
-        sessionStarted = false
-        firstSampleTime = nil
+
+        // All of this is read by the capture callbacks, so reset it under the same
+        // queue they use. A sample handler dispatched before `stopCapture()` returned
+        // can still be in flight here.
         syncQueue.sync {
+            self.systemGain = max(0, config.systemGain)
+            self.micGain = max(0, config.micGain)
+            self.capturesSystemAudio = config.capturesSystemAudio
+            self.sessionStarted = false
+            self.didReportWriterFailure = false
+            self.firstSampleTime = nil
             self.isPaused = false
             self.pauseStartedAtHostTime = nil
             self.accumulatedPauseDuration = .zero
             self.resumeSourceCutoff = nil
             self.mediaGeneration &+= 1
+            self.audioFramesWritten = 0
+            self.audioSampleCount = 0
+            self.lastSystemLevelEmission = 0
+            self.lastMixClippingEmission = 0
+            self.usesSyntheticAudioClock = false
+            self.didReceiveSystemAudio = false
+            self.syntheticClockOrigin = nil
+            self.compositeCamera = config.compositeCamera
+            self.cameraFrameProvider = config.cameraFrameProvider
+            self.tileLayoutProvider = config.tileLayoutProvider
         }
-        audioFramesWritten = 0
-        audioSampleCount = 0
-        lastSystemLevelEmission = 0
-        lastMixClippingEmission = 0
         stopMicOnlyTimer()
+        stopAudioStallWatchdog()
         micRing.reset()
-        compositeCamera = config.compositeCamera
-        cameraFrameProvider = config.cameraFrameProvider
-        tileLayoutProvider = config.tileLayoutProvider
+        // The compositor documents itself as video-queue-only; honour that rather than
+        // relying on `stopCapture()` having drained every handler.
+        videoQueue.sync { compositor.reset() }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        guard let display = content.displays.first(where: { $0.displayID == config.display.displayID }) ?? content.displays.first else {
-            throw ScreenRecorderError.noDisplay
+
+        let filter: SCContentFilter
+        let native: (width: Int, height: Int)
+        let scalesToFit: Bool
+        switch config.target {
+        case .display(let requested):
+            guard let display = content.displays.first(where: { $0.displayID == requested.displayID })
+                ?? content.displays.first
+            else {
+                throw ScreenRecorderError.noDisplay
+            }
+            let excludeWindows = content.windows.filter {
+                config.excludeWindowIDs.contains(CGWindowID($0.windowID))
+            }
+            filter = SCContentFilter(display: display, excludingWindows: excludeWindows)
+            native = DisplayEnumerator.nativePixelSize(for: display)
+            // The stream size already matches the display aspect, so scaling would only
+            // introduce resampling error.
+            scalesToFit = false
+
+        case .window(let requested):
+            guard let window = content.windows.first(where: { $0.windowID == requested.windowID }) else {
+                throw ScreenRecorderError.windowUnavailable
+            }
+            filter = SCContentFilter(desktopIndependentWindow: window)
+            native = WindowEnumerator.nativePixelSize(for: window)
+            // A window can be resized mid-recording while the output stays fixed;
+            // letterboxing it beats cropping the user's content away.
+            scalesToFit = true
         }
 
-        let excludeWindows = content.windows.filter { config.excludeWindowIDs.contains(CGWindowID($0.windowID)) }
-        let filter = SCContentFilter(display: display, excludingWindows: excludeWindows)
-
-        let native = DisplayEnumerator.nativePixelSize(for: display)
         let output = config.quality.outputSize(nativeWidth: native.width, nativeHeight: native.height)
         let width = output.width
         let height = output.height
         NSLog(
-            "StreamCap: capture quality=%@ native=%dx%d output=%dx%d",
+            "StreamCap: capture quality=%@ codec=%@ native=%dx%d output=%dx%d",
             config.quality.rawValue,
+            config.codec.rawValue,
             native.width,
             native.height,
             width,
@@ -158,7 +237,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         let streamConfig = SCStreamConfiguration()
         streamConfig.width = width
         streamConfig.height = height
-        streamConfig.scalesToFit = false
+        streamConfig.scalesToFit = scalesToFit
         // A shallow queue limits work backlog and keeps thermals predictable under load.
         streamConfig.queueDepth = 5
         streamConfig.showsCursor = config.showsCursor
@@ -172,23 +251,29 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         streamConfig.sampleRate = 48_000
         streamConfig.channelCount = 2
 
-        try prepareWriter(url: config.outputURL, width: width, height: height, fps: config.fps)
+        try prepareWriter(
+            url: config.outputURL,
+            width: width,
+            height: height,
+            fps: config.fps,
+            codec: config.codec
+        )
 
         activeMicName = ""
         micCapture.onLevel = { [weak self] sample in
             self?.onAudioLevel?(.microphone, sample)
         }
         if wantsMic {
-            do {
-                try micCapture.start(deviceID: config.selectedMicID)
-                activeMicName = micCapture.activeDeviceName
-                NSLog("StreamCap: using mic '%@'", activeMicName)
-            } catch {
+            if let error = await startMicrophone(deviceID: config.selectedMicID) {
                 NSLog("StreamCap: microphone start failed: \(error.localizedDescription)")
                 // Surface to UI — don't fail the whole recording (system audio may still work).
+                let wrapped = ScreenRecorderError.microphoneUnavailable(error.localizedDescription)
                 await MainActor.run {
-                    self.onError?(error)
+                    self.onError?(wrapped)
                 }
+            } else {
+                activeMicName = micCapture.activeDeviceName
+                NSLog("StreamCap: using mic '%@'", activeMicName)
             }
         }
 
@@ -217,8 +302,10 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             self.mediaGeneration &+= 1
         }
 
-        // Mic-only (or backup) clock when system audio isn't driving the writer.
-        if !config.capturesSystemAudio, wantsMic {
+        // Mic-only clock when system audio isn't driving the writer.
+        if config.capturesSystemAudio {
+            startAudioStallWatchdog()
+        } else {
             startMicOnlyTimer()
         }
 
@@ -227,7 +314,21 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             config.capturesSystemAudio ? 1 : 0,
             wantsMic ? 1 : 0
         )
-        await MainActor.run { self.onStarted?() }
+    }
+
+    /// Runs the blocking `MicCapture.start` off the cooperative thread pool.
+    /// Returns the failure, or `nil` on success.
+    private func startMicrophone(deviceID: String?) async -> Error? {
+        await withCheckedContinuation { continuation in
+            micStartQueue.async { [micCapture] in
+                do {
+                    try micCapture.start(deviceID: deviceID)
+                    continuation.resume(returning: nil)
+                } catch {
+                    continuation.resume(returning: error)
+                }
+            }
+        }
     }
 
     func stop() async -> URL? {
@@ -288,50 +389,98 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         }
         micCapture.setPaused(false)
         stopMicOnlyTimer()
+        stopAudioStallWatchdog()
         let currentStream = stream
         stream = nil
-        micCapture.stop()
+        await stopMicrophone()
 
         if let currentStream {
             try? await currentStream.stopCapture()
         }
 
-        let finishedURL: URL? = syncQueue.sync {
+        // Decide what to finish while holding the queue, but never block it on the
+        // writer: `finishWriting` can take seconds, and pending appends need the queue.
+        enum FinishPlan {
+            case finish(AVAssetWriter, URL?)
+            /// The writer already failed, but fragments up to the failure are on disk.
+            case salvage(URL?)
+            case discard
+        }
+
+        let plan: FinishPlan = syncQueue.sync {
             guard finishWriter, let writer else {
                 clearWriter()
-                return nil
+                return .discard
             }
 
             NSLog("StreamCap: finishing writer audioSamples=\(self.audioSampleCount)")
 
-            if writer.status == .writing {
-                videoInput?.markAsFinished()
-                audioInput?.markAsFinished()
-                let semaphore = DispatchSemaphore(value: 0)
-                var ok = false
-                writer.finishWriting {
-                    ok = writer.status == .completed
-                    if !ok {
-                        NSLog("StreamCap: finishWriting failed \(writer.error?.localizedDescription ?? "?")")
-                    }
-                    semaphore.signal()
-                }
-                _ = semaphore.wait(timeout: .now() + 15)
-                let url = ok ? outputURL : nil
-                clearWriter()
-                return url
-            } else {
+            guard writer.status == .writing else {
                 if writer.status == .failed {
                     NSLog("StreamCap: writer failed \(writer.error?.localizedDescription ?? "?")")
-                    try? FileManager.default.removeItem(at: writer.outputURL)
+                    // With `movieFragmentInterval` set, everything up to the last
+                    // fragment is already on disk and playable. Deleting it would throw
+                    // away the recording the fragments exist to preserve — so only bin
+                    // the file when nothing was ever written to it.
+                    if !sessionStarted {
+                        try? FileManager.default.removeItem(at: writer.outputURL)
+                        clearWriter()
+                        return .discard
+                    }
+                    let salvaged = outputURL
+                    clearWriter()
+                    return .salvage(salvaged)
                 }
                 clearWriter()
-                return nil
+                return .discard
             }
+
+            videoInput?.markAsFinished()
+            audioInput?.markAsFinished()
+            let url = outputURL
+            clearWriter()
+            return .finish(writer, url)
         }
 
-        await MainActor.run { self.onStopped?(finishedURL) }
-        return finishedURL
+        switch plan {
+        case .discard:
+            return nil
+        case .salvage(let url):
+            // Report only what actually landed; a fragmented file with no readable
+            // duration is worse than admitting the recording was lost.
+            guard let url, FileManager.default.fileExists(atPath: url.path) else { return nil }
+            NSLog("StreamCap: salvaged partial recording at %@", url.lastPathComponent)
+            return url
+        case .finish:
+            break
+        }
+        guard case .finish(let writer, let url) = plan else { return nil }
+
+        // `AVAssetWriter` is not `Sendable`, but by this point every append path has been
+        // shut off (`isRecording` is false and the generation has advanced), so this
+        // instance is reachable from exactly one place: here.
+        let box = UncheckedBox(writer)
+        let completed = await withCheckedContinuation { continuation in
+            box.value.finishWriting {
+                let ok = box.value.status == .completed
+                if !ok {
+                    NSLog("StreamCap: finishWriting failed \(box.value.error?.localizedDescription ?? "?")")
+                }
+                continuation.resume(returning: ok)
+            }
+        }
+        return completed ? url : nil
+    }
+
+    /// `AVCaptureSession.stopRunning` and the Core Audio default-input restore both
+    /// block; keep them off the cooperative thread pool.
+    private func stopMicrophone() async {
+        await withCheckedContinuation { continuation in
+            micStartQueue.async { [micCapture] in
+                micCapture.stop()
+                continuation.resume()
+            }
+        }
     }
 
     private func clearWriter() {
@@ -342,7 +491,13 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         sessionStarted = false
     }
 
-    private func prepareWriter(url: URL, width: Int, height: Int, fps: Int) throws {
+    private func prepareWriter(
+        url: URL,
+        width: Int,
+        height: Int,
+        fps: Int,
+        codec: VideoCodecOption
+    ) throws {
         try? FileManager.default.removeItem(at: url)
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
@@ -350,17 +505,32 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         )
 
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        // Without periodic fragments the moov atom is only written at the end, so a crash
+        // or forced quit leaves an unplayable file. Fragments cap that loss at a few seconds.
+        writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
+        writer.shouldOptimizeForNetworkUse = true
+
+        let bitRate = Int(Double(width * height) * codec.bitsPerPixel)
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: bitRate,
+            AVVideoExpectedSourceFrameRateKey: fps,
+            AVVideoMaxKeyFrameIntervalKey: fps * 2,
+        ]
+        let codecType: AVVideoCodecType
+        switch codec {
+        case .h264:
+            codecType = .h264
+            compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+        case .hevc:
+            codecType = .hevc
+            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main_AutoLevel as String
+        }
 
         let videoSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoCodecKey: codecType,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: width * height * 6,
-                AVVideoExpectedSourceFrameRateKey: fps,
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-                AVVideoMaxKeyFrameIntervalKey: fps * 2,
-            ] as [String: Any],
+            AVVideoCompressionPropertiesKey: compression,
         ]
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = true
@@ -419,9 +589,10 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
 
     private func micOnlyTicket() -> MicOnlyTicket? {
         syncQueue.sync {
-            guard isRecording, !isPaused, sessionStarted, let firstSampleTime else { return nil }
+            guard isRecording, !isPaused, sessionStarted else { return nil }
+            guard let origin = syntheticClockOrigin ?? firstSampleTime else { return nil }
             let presentationTime = CMTimeAdd(
-                firstSampleTime,
+                origin,
                 CMTime(value: audioFramesWritten, timescale: CMTimeScale(audioSampleRate))
             )
             return MicOnlyTicket(
@@ -464,21 +635,38 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             guard self.isRecording,
                   !self.isPaused,
                   ticket.generation == self.mediaGeneration,
-                  let writer = self.writer, writer.status == .writing,
-                  let input = self.videoInput,
+                  let writer = self.writer
+            else { return }
+            guard writer.status == .writing else {
+                self.reportWriterFailureIfNeeded(writer)
+                return
+            }
+            guard let input = self.videoInput,
                   let adaptor = self.pixelAdaptor,
                   input.isReadyForMoreMediaData
             else { return }
             self.startSessionIfNeeded(at: ticket.presentationTime)
             guard self.sessionStarted else { return }
-            _ = adaptor.append(outputBuffer, withPresentationTime: ticket.presentationTime)
+            if !adaptor.append(outputBuffer, withPresentationTime: ticket.presentationTime) {
+                self.reportWriterFailureIfNeeded(writer)
+            }
         }
+    }
+
+    /// Must be called on `syncQueue`.
+    private func reportWriterFailureIfNeeded(_ writer: AVAssetWriter) {
+        guard writer.status == .failed, !didReportWriterFailure else { return }
+        didReportWriterFailure = true
+        let message = writer.error?.localizedDescription ?? "The recording could not be written."
+        NSLog("StreamCap: writer failed mid-recording — %@", message)
+        onWriterFailure?(message)
     }
 
     // MARK: - System audio callback → mix + write (primary path)
 
     private func handleSystemAudio(_ sampleBuffer: CMSampleBuffer) {
         guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        syncQueue.sync { didReceiveSystemAudio = true }
 
         let sourcePTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard let ticket = mediaTicket(for: sourcePTS) else { return }
@@ -491,6 +679,10 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             return
         }
         emitSystemLevelIfNeeded(samples: system)
+
+        // Once the synthetic clock has taken over, the mic-only timer owns the audio
+        // timeline. Writing here too would interleave two clocks and corrupt the track.
+        guard !syncQueue.sync(execute: { usesSyntheticAudioClock }) else { return }
 
         // Pull matching mic frames (already 48 kHz mono).
         var mic = [Float](repeating: 0, count: frameCount)
@@ -573,13 +765,80 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         timer.setEventHandler { [weak self] in
             self?.writeMicOnlyChunk()
         }
+        // Publish only if the recording is still live: `stopInternal` may have run
+        // between the stall check and here, and a timer installed after that would tick
+        // forever. Read the flag before taking `timerLock` so the two are never nested.
+        let stillRecording = syncQueue.sync { isRecording }
+        guard stillRecording else {
+            timer.cancel()
+            return
+        }
+        timerLock.lock()
         micOnlyTimer = timer
+        timerLock.unlock()
         timer.resume()
     }
 
     private func stopMicOnlyTimer() {
-        micOnlyTimer?.cancel()
+        timerLock.lock()
+        let timer = micOnlyTimer
         micOnlyTimer = nil
+        timerLock.unlock()
+        timer?.cancel()
+    }
+
+    /// Guards against the one failure that produces a completely silent recording:
+    /// system audio was requested, is the thing driving the audio track, and never
+    /// delivers a single buffer. The mic-only clock then takes over so the file still
+    /// has narration — and, failing that, silence, which at least plays.
+    ///
+    /// Deliberately scoped to "never arrived" rather than "went quiet for a while".
+    /// Swapping clocks mid-stream would have to splice two timelines that were never
+    /// aligned, and a transient gap is already surfaced to the user as "no signal";
+    /// trading a visible warning for a possible timestamp collision is a bad deal.
+    private func startAudioStallWatchdog() {
+        stopAudioStallWatchdog()
+        let timer = DispatchSource.makeTimerSource(queue: audioQueue)
+        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(1), leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            self?.checkForAudioStall()
+        }
+        timerLock.lock()
+        audioStallWatchdog = timer
+        timerLock.unlock()
+        timer.resume()
+    }
+
+    private func stopAudioStallWatchdog() {
+        timerLock.lock()
+        let timer = audioStallWatchdog
+        audioStallWatchdog = nil
+        timerLock.unlock()
+        timer?.cancel()
+    }
+
+    private func checkForAudioStall() {
+        let shouldFallBack: Bool = syncQueue.sync {
+            guard isRecording, !isPaused, !usesSyntheticAudioClock, sessionStarted else { return false }
+            guard !didReceiveSystemAudio else {
+                // Audio is flowing; this watchdog has nothing left to protect against.
+                return false
+            }
+            usesSyntheticAudioClock = true
+            // No system buffer was ever written, so the session's own start time is the
+            // only thing on the audio timeline and is a safe anchor.
+            syntheticClockOrigin = firstSampleTime
+            audioFramesWritten = 0
+            return true
+        }
+        guard shouldFallBack else { return }
+
+        NSLog("StreamCap: system audio never started — falling back to the microphone clock")
+        stopAudioStallWatchdog()
+        // Started even with no microphone: the timer then writes silence, and an audio
+        // track with silence in it is a file that plays. A track with no samples at all
+        // makes `finishWriting` fail and loses the recording.
+        startMicOnlyTimer()
     }
 
     private func writeMicOnlyChunk() {
@@ -632,9 +891,13 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             guard self.isRecording,
                   !self.isPaused,
                   generation == self.mediaGeneration,
-                  let writer = self.writer, writer.status == .writing,
-                  let input = self.audioInput
+                  let writer = self.writer
             else { return }
+            guard writer.status == .writing else {
+                self.reportWriterFailureIfNeeded(writer)
+                return
+            }
+            guard let input = self.audioInput else { return }
 
             if let sessionStartTime {
                 self.startSessionIfNeeded(at: sessionStartTime)
@@ -652,6 +915,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
                 }
             } else {
                 NSLog("StreamCap: audio append failed writer=\(writer.status.rawValue) err=\(writer.error?.localizedDescription ?? "-")")
+                self.reportWriterFailureIfNeeded(writer)
             }
         }
         return ok
@@ -849,6 +1113,16 @@ extension ScreenRecorder: SCStreamOutput, SCStreamDelegate {
     }
 }
 
+/// Carries a non-`Sendable` value across a concurrency boundary where the caller has
+/// established, by other means, that only one thread can reach it.
+private final class UncheckedBox<Value>: @unchecked Sendable {
+    let value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+}
+
 @inline(__always)
 private func clampAudio(_ x: Float) -> Float {
     if x > 1 { return 1 }
@@ -857,22 +1131,20 @@ private func clampAudio(_ x: Float) -> Float {
 }
 
 enum DisplayEnumerator {
+    @MainActor
     static func loadDisplays() async throws -> [DisplayChoice] {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         return content.displays.enumerated().map { index, display in
-            let name: String
-            if #available(macOS 14.0, *), let ns = matchingScreen(for: display) {
-                name = ns.localizedName
-            } else {
-                name = "Display \(index + 1)"
-            }
+            let name = matchingScreen(for: display)?.localizedName ?? "Display \(index + 1)"
             let pixels = nativePixelSize(for: display)
             return DisplayChoice(
                 id: display.displayID,
                 name: name,
                 width: pixels.width,
                 height: pixels.height,
-                scDisplay: display
+                scDisplay: display,
+                appKitFrame: matchingScreen(for: display)?.frame
+                    ?? CoordinateSpace.appKitFrame(fromCoreGraphics: display.frame)
             )
         }
     }
@@ -909,9 +1181,83 @@ enum DisplayEnumerator {
         return (scW, scH)
     }
 
-    private static func matchingScreen(for display: SCDisplay) -> NSScreen? {
+    static func matchingScreen(for display: SCDisplay) -> NSScreen? {
         NSScreen.screens.first(where: {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID
         })
+    }
+
+    /// Backing scale of the display a **Core Graphics** rect sits on.
+    ///
+    /// Uses CoreGraphics rather than `NSScreen` for two reasons: `SCWindow.frame` is
+    /// already in CG's coordinate space, so no conversion can be got wrong; and this is
+    /// called from `ScreenRecorder.start`, which is not on the main actor.
+    static func backingScale(containingCoreGraphicsRect frame: CGRect) -> CGFloat {
+        var displayCount: UInt32 = 0
+        guard CGGetDisplaysWithRect(frame, 0, nil, &displayCount) == .success, displayCount > 0 else {
+            return fallbackBackingScale()
+        }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        guard CGGetDisplaysWithRect(frame, displayCount, &displays, &displayCount) == .success,
+              let display = displays.first,
+              let mode = CGDisplayCopyDisplayMode(display)
+        else {
+            return fallbackBackingScale()
+        }
+        // Pixel width over point width is exactly the backing scale factor.
+        let points = mode.width
+        let pixels = mode.pixelWidth
+        guard points > 0, pixels > 0 else { return fallbackBackingScale() }
+        return CGFloat(pixels) / CGFloat(points)
+    }
+
+    private static func fallbackBackingScale() -> CGFloat {
+        guard let mode = CGDisplayCopyDisplayMode(CGMainDisplayID()), mode.width > 0 else { return 2 }
+        return CGFloat(mode.pixelWidth) / CGFloat(mode.width)
+    }
+}
+
+enum WindowEnumerator {
+    /// Windows a person would plausibly want to record: on screen, big enough to see,
+    /// and belonging to a real app rather than the window server's own furniture.
+    @MainActor
+    static func loadWindows() async throws -> [WindowChoice] {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        return content.windows
+            .filter { window in
+                guard window.isOnScreen else { return false }
+                guard window.frame.width >= 120, window.frame.height >= 120 else { return false }
+                let owner = window.owningApplication?.applicationName ?? ""
+                guard !owner.isEmpty else { return false }
+                // The app's own control panel and camera tile are never useful targets.
+                return window.owningApplication?.bundleIdentifier != Bundle.main.bundleIdentifier
+            }
+            .sorted { lhs, rhs in
+                let lhsApp = lhs.owningApplication?.applicationName ?? ""
+                let rhsApp = rhs.owningApplication?.applicationName ?? ""
+                if lhsApp != rhsApp { return lhsApp.localizedCaseInsensitiveCompare(rhsApp) == .orderedAscending }
+                return (lhs.title ?? "").localizedCaseInsensitiveCompare(rhs.title ?? "") == .orderedAscending
+            }
+            .map { window in
+                let pixels = nativePixelSize(for: window)
+                return WindowChoice(
+                    id: window.windowID,
+                    title: window.title ?? "",
+                    appName: window.owningApplication?.applicationName ?? "Unknown app",
+                    width: pixels.width,
+                    height: pixels.height,
+                    scWindow: window,
+                    appKitFrame: CoordinateSpace.appKitFrame(fromCoreGraphics: window.frame)
+                )
+            }
+    }
+
+    static func nativePixelSize(for window: SCWindow) -> (width: Int, height: Int) {
+        // `SCWindow.frame` is in Core Graphics space — pass it through unconverted.
+        let scale = DisplayEnumerator.backingScale(containingCoreGraphicsRect: window.frame)
+        return (
+            max(Int((window.frame.width * scale).rounded()), 2),
+            max(Int((window.frame.height * scale).rounded()), 2)
+        )
     }
 }

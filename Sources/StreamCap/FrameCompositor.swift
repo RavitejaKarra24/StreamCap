@@ -27,15 +27,29 @@ final class FrameCompositor {
     private var cachedAssetKey: TileAssetKey?
     private var cachedAssets: TileAssets?
 
+    private var pool: CVPixelBufferPool?
+    private var poolSize: (width: Int, height: Int)?
+
     struct TileLayout: Sendable {
         var shape: CameraShape
-        /// Tile size in **display points** (width × height; may be non-square for Rectangle).
+        /// Tile size in **points** (width × height; may be non-square for Rectangle).
         var sizeInPoints: CGSize
-        /// Bottom-left of the tile in **display points** (AppKit / NSScreen space).
+        /// Bottom-left of the tile relative to the captured content's bottom-left,
+        /// in points (AppKit space, which shares `CIImage`'s y-up convention).
         var originInPoints: CGPoint
         var mirror: Bool
-        /// SCDisplay.frame.size (points).
-        var displayPointSize: CGSize
+        /// Size of the captured content in points — the display for display capture,
+        /// the window's frame for window capture.
+        var contentPointSize: CGSize
+    }
+
+    /// Drops cached tile artwork and the buffer pool between recordings so a new
+    /// output size never reuses buffers cut for the previous one.
+    func reset() {
+        cachedAssetKey = nil
+        cachedAssets = nil
+        pool = nil
+        poolSize = nil
     }
 
     func composite(
@@ -53,18 +67,27 @@ final class FrameCompositor {
         guard screenW > 0, screenH > 0 else { return screen }
 
         // CIImage from CVPixelBuffer uses bottom-left origin — same as AppKit.
-        let sx = CGFloat(screenW) / max(layout.displayPointSize.width, 1)
-        let sy = CGFloat(screenH) / max(layout.displayPointSize.height, 1)
+        let sx = CGFloat(screenW) / max(layout.contentPointSize.width, 1)
+        let sy = CGFloat(screenH) / max(layout.contentPointSize.height, 1)
         let scale = (sx + sy) * 0.5
 
+        // The tile keeps its full geometry even when it hangs off the captured content.
+        // Shrinking it to the visible intersection would squash a circle into a partial
+        // ellipse instead of clipping it — which is the normal case in window capture,
+        // where the floating tile usually only partly overlaps the recorded window.
+        // The final `ciContext.render(bounds:)` does the clipping.
         let tileRect = CGRect(
             x: layout.originInPoints.x * sx,
             y: layout.originInPoints.y * sy,
             width: layout.sizeInPoints.width * scale,
             height: layout.sizeInPoints.height * scale
-        ).integral.intersection(CGRect(x: 0, y: 0, width: screenW, height: screenH))
+        ).integral
 
-        guard tileRect.width > 2, tileRect.height > 2 else { return screen }
+        let frameRect = CGRect(x: 0, y: 0, width: screenW, height: screenH)
+        let visible = tileRect.intersection(frameRect)
+        guard tileRect.width > 2, tileRect.height > 2,
+              visible.width > 2, visible.height > 2
+        else { return screen }
 
         // Normalize origins — ScreenCaptureKit buffers sometimes have non-zero extent.origin.
         let screenImage = CIImage(cvPixelBuffer: screen).matchedExtentToOriginZero()
@@ -129,19 +152,7 @@ final class FrameCompositor {
         ))
         let composed = ring.composited(over: maskedCamera.composited(over: screenImage))
 
-        var output: CVPixelBuffer?
-        CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            screenW,
-            screenH,
-            kCVPixelFormatType_32BGRA,
-            [
-                kCVPixelBufferMetalCompatibilityKey: true,
-                kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
-            ] as CFDictionary,
-            &output
-        )
-        guard let output else { return screen }
+        guard let output = makeOutputBuffer(width: screenW, height: screenH) else { return screen }
 
         ciContext.render(
             composed,
@@ -150,6 +161,47 @@ final class FrameCompositor {
             colorSpace: CGColorSpaceCreateDeviceRGB()
         )
         return output
+    }
+
+    /// Allocating a fresh `CVPixelBuffer` for every frame means a multi-megabyte
+    /// IOSurface allocation 24–60 times a second. A pool recycles them instead, which is
+    /// the difference between steady and sawtooth memory use during a long recording.
+    private func makeOutputBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        if poolSize?.width != width || poolSize?.height != height {
+            pool = nil
+            poolSize = nil
+            var created: CVPixelBufferPool?
+            let attributes: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+            ]
+            // Keep a few buffers alive between frames so steady-state recording does no
+            // allocation at all. (This is a floor, not a ceiling — the pool still grows
+            // if the encoder holds on to more than this.)
+            let poolAttributes: [String: Any] = [
+                kCVPixelBufferPoolMinimumBufferCountKey as String: 3
+            ]
+            guard CVPixelBufferPoolCreate(
+                kCFAllocatorDefault,
+                poolAttributes as CFDictionary,
+                attributes as CFDictionary,
+                &created
+            ) == kCVReturnSuccess, let created else {
+                return nil
+            }
+            pool = created
+            poolSize = (width, height)
+        }
+
+        guard let pool else { return nil }
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer) == kCVReturnSuccess else {
+            return nil
+        }
+        return buffer
     }
 
     private func tileAssets(shape: CameraShape, size: CGSize) -> TileAssets {

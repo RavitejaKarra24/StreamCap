@@ -29,6 +29,8 @@ final class MicCapture: NSObject, @unchecked Sendable {
 
     static let targetSampleRate: Double = 48_000
 
+    /// Set before `start(deviceID:)` and left alone afterwards — live gain is applied
+    /// at mix time in `ScreenRecorder`, so the capture callback reads a constant here.
     var gain: Float = 1.0
     var onLevel: (@Sendable (AudioLevelSample) -> Void)?
     private(set) var sampleRate: Double = MicCapture.targetSampleRate
@@ -52,13 +54,15 @@ final class MicCapture: NSObject, @unchecked Sendable {
         super.init()
     }
 
-    func availableInputs() -> [MicChoice] {
+    /// Static so the UI can list inputs without constructing an `AVCaptureSession`
+    /// (device refreshes happen on every hot-plug and screen-layout change).
+    static func availableInputs() -> [MicChoice] {
         // Prefer Core Audio input list (includes AirPods even when not default),
         // then merge any AVCapture-only devices.
         var seen = Set<String>()
         var result: [MicChoice] = []
 
-        for dev in Self.coreAudioInputDevices() {
+        for dev in coreAudioInputDevices() {
             if seen.insert(dev.id).inserted {
                 result.append(dev)
             }
@@ -233,7 +237,10 @@ extension MicCapture: AVCaptureAudioDataOutputSampleBufferDelegate {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard !isPaused, isRunning, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        // `isPaused` is confined to this queue. `isRunning` is deliberately not read here:
+        // `stop()` clears the sample-buffer delegate before touching it, and reading it
+        // under `lock` would park the audio thread behind a device-switch sleep.
+        guard !isPaused, CMSampleBufferDataIsReady(sampleBuffer) else { return }
         guard let pcm = Self.makePCMBuffer(from: sampleBuffer) else { return }
         guard let converted = convertDraining(pcm),
               let data = converted.floatChannelData

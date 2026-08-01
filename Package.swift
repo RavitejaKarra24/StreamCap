@@ -24,6 +24,9 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("Accelerate"),
+                .linkedFramework("VideoToolbox"),
+                // RegisterEventHotKey — global shortcuts without an Accessibility grant.
+                .linkedFramework("Carbon"),
                 .unsafeFlags([
                     "-Xlinker", "-sectcreate",
                     "-Xlinker", "__TEXT",

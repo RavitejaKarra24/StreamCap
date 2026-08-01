@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import ScreenCaptureKit
 
@@ -28,6 +29,44 @@ enum CameraShape: String, CaseIterable, Identifiable, Sendable {
 
     var isSquareBounds: Bool {
         self != .rectangle
+    }
+}
+
+/// What the recorder points at: a whole display, or one window on its own.
+enum CaptureTargetKind: String, CaseIterable, Identifiable {
+    case display = "Display"
+    case window = "Window"
+
+    var id: String { rawValue }
+
+    var subtitle: String {
+        switch self {
+        case .display: return "Everything on one screen"
+        case .window: return "One window, even when covered"
+        }
+    }
+}
+
+/// Video codec written into the MP4.
+enum VideoCodecOption: String, CaseIterable, Identifiable, Sendable {
+    case h264 = "H.264"
+    case hevc = "HEVC"
+
+    var id: String { rawValue }
+
+    var detail: String {
+        switch self {
+        case .h264: return "Plays everywhere, including older software"
+        case .hevc: return "Roughly half the file size, needs macOS/iOS or a recent player"
+        }
+    }
+
+    /// HEVC reaches comparable quality at a much lower bitrate.
+    var bitsPerPixel: Double {
+        switch self {
+        case .h264: return 6
+        case .hevc: return 3.2
+        }
     }
 }
 
@@ -166,12 +205,40 @@ struct DisplayChoice: Identifiable, Hashable {
     let width: Int
     let height: Int
     let scDisplay: SCDisplay
+    /// Display bounds in AppKit's global, bottom-left-origin point space. The camera
+    /// tile's `NSWindow.frame` lives in that same space, so compositing the tile onto a
+    /// secondary display needs this rather than `SCDisplay.frame` (top-left CG space).
+    let appKitFrame: CGRect
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
     }
 
     static func == (lhs: DisplayChoice, rhs: DisplayChoice) -> Bool {
+        lhs.id == rhs.id
+    }
+}
+
+struct WindowChoice: Identifiable, Hashable {
+    let id: CGWindowID
+    /// Window title, or the app name when the window is untitled.
+    let title: String
+    let appName: String
+    let width: Int
+    let height: Int
+    let scWindow: SCWindow
+    /// Window bounds in AppKit's global, bottom-left-origin point space.
+    let appKitFrame: CGRect
+
+    var displayName: String {
+        title.isEmpty ? appName : "\(appName) — \(title)"
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+
+    static func == (lhs: WindowChoice, rhs: WindowChoice) -> Bool {
         lhs.id == rhs.id
     }
 }
@@ -184,4 +251,36 @@ struct CameraChoice: Identifiable, Hashable {
 struct MicChoice: Identifiable, Hashable {
     let id: String
     let name: String
+}
+
+/// ScreenCaptureKit reports frames in Core Graphics' global space (origin at the
+/// top-left of the primary display, y growing downward). `NSWindow.frame` and
+/// `CIImage` both use AppKit's space (origin bottom-left, y growing upward).
+/// Mixing the two silently misplaces the composited camera tile on any layout
+/// where the primary display is not the one being recorded.
+enum CoordinateSpace {
+    @MainActor
+    static func appKitFrame(fromCoreGraphics frame: CGRect) -> CGRect {
+        guard let primary = NSScreen.screens.first else { return frame }
+        return CGRect(
+            x: frame.origin.x,
+            y: primary.frame.height - frame.origin.y - frame.height,
+            width: frame.width,
+            height: frame.height
+        )
+    }
+}
+
+extension TimeInterval {
+    /// `05:12` under an hour, `1:05:12` beyond it.
+    var recordingClockString: String {
+        let total = Int(max(self, 0).rounded(.down))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let seconds = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%02d:%02d", minutes, seconds)
+    }
 }

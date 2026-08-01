@@ -4,7 +4,12 @@ import CoreVideo
 import Foundation
 
 /// Owns the AVCaptureSession, preview, and a locked latest frame for software compositing.
-final class CameraManager: NSObject, ObservableObject {
+///
+/// `@unchecked Sendable` is accurate rather than a shortcut: published state is
+/// `@MainActor`, every mutation of `session` / `videoInput` / `activeDeviceID` happens on
+/// `sessionQueue`, and `latestPixelBuffer` is guarded by `frameLock` because the
+/// recorder's video queue reads it.
+final class CameraManager: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor @Published private(set) var devices: [CameraChoice] = []
     @MainActor @Published var selectedDeviceID: String?
     @MainActor @Published private(set) var isRunning = false
@@ -13,10 +18,14 @@ final class CameraManager: NSObject, ObservableObject {
     @MainActor @Published private(set) var aspectRatio: CGFloat = 16.0 / 9.0
 
     let session = AVCaptureSession()
-    private var videoInput: AVCaptureDeviceInput?
     private let videoOutput = AVCaptureVideoDataOutput()
     private let sessionQueue = DispatchQueue(label: "com.streamcap.camera.session")
     private let frameQueue = DispatchQueue(label: "com.streamcap.camera.frames")
+
+    /// All three are confined to `sessionQueue`.
+    private var videoInput: AVCaptureDeviceInput?
+    private var isSessionRunning = false
+    private var activeDeviceID: String?
 
     private let frameLock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
@@ -28,8 +37,10 @@ final class CameraManager: NSObject, ObservableObject {
         return lockedAspect
     }
 
+    /// `preferred` is the camera the user chose, which may currently be unplugged —
+    /// it wins whenever it is back, without the caller having to re-select it.
     @MainActor
-    func refreshDevices() {
+    func refreshDevices(preferring preferred: String? = nil) {
         let discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.builtInWideAngleCamera, .continuityCamera, .external],
             mediaType: .video,
@@ -37,27 +48,45 @@ final class CameraManager: NSObject, ObservableObject {
         )
         let mapped = discovery.devices.map { CameraChoice(id: $0.uniqueID, name: $0.localizedName) }
         devices = mapped
-        if selectedDeviceID == nil || !mapped.contains(where: { $0.id == selectedDeviceID }) {
+        if let preferred, mapped.contains(where: { $0.id == preferred }) {
+            selectedDeviceID = preferred
+        } else if selectedDeviceID == nil || !mapped.contains(where: { $0.id == selectedDeviceID }) {
             selectedDeviceID = mapped.first?.id
         }
     }
 
     @MainActor
     func start() {
-        guard !isRunning else { return }
         guard let selectedDeviceID else {
             errorMessage = "No camera available."
             return
         }
-        let deviceID = selectedDeviceID
+        configureAndRun(deviceID: selectedDeviceID, force: false)
+    }
 
+    /// Switches to whatever `selectedDeviceID` now holds.
+    @MainActor
+    func restartIfNeeded() {
+        guard let selectedDeviceID else { return }
+        configureAndRun(deviceID: selectedDeviceID, force: true)
+    }
+
+    /// Everything that touches the session runs here, serialized. `isRunning` on the
+    /// main actor is a mirror of `isSessionRunning` and lags it, so it must never be
+    /// used to decide whether work is needed — that check belongs on `sessionQueue`.
+    private func configureAndRun(deviceID: String, force: Bool) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            if !force, self.isSessionRunning, self.activeDeviceID == deviceID { return }
+
             guard let device = AVCaptureDevice(uniqueID: deviceID) else {
                 DispatchQueue.main.async { self.errorMessage = "Could not open the selected camera." }
                 return
             }
 
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
             self.session.beginConfiguration()
             self.session.sessionPreset = .high
 
@@ -109,12 +138,16 @@ final class CameraManager: NSObject, ObservableObject {
                 if !self.session.isRunning {
                     self.session.startRunning()
                 }
+                self.isSessionRunning = true
+                self.activeDeviceID = deviceID
                 DispatchQueue.main.async {
                     self.isRunning = true
                     self.errorMessage = nil
                 }
             } catch {
                 self.session.commitConfiguration()
+                self.isSessionRunning = false
+                self.activeDeviceID = nil
                 DispatchQueue.main.async {
                     self.errorMessage = error.localizedDescription
                     self.isRunning = false
@@ -135,18 +168,13 @@ final class CameraManager: NSObject, ObservableObject {
             for input in self.session.inputs { self.session.removeInput(input) }
             for output in self.session.outputs { self.session.removeOutput(output) }
             self.session.commitConfiguration()
+            self.videoInput = nil
+            self.isSessionRunning = false
+            self.activeDeviceID = nil
             self.frameLock.lock()
             self.latestPixelBuffer = nil
             self.frameLock.unlock()
             DispatchQueue.main.async { self.isRunning = false }
-        }
-    }
-
-    @MainActor
-    func restartIfNeeded() {
-        stop()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            self?.start()
         }
     }
 

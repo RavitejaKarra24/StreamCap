@@ -14,11 +14,16 @@ final class AppState: ObservableObject {
     @Published var errorMessage: String?
 
     let telemetry = RecordingTelemetry()
+    let recordings = RecordingLibrary()
     @Published private(set) var preflightMicError: String?
     @Published private(set) var availableDiskBytes: Int64?
+    @Published private(set) var hotKeysActive = false
 
+    @Published var captureTargetKind: CaptureTargetKind = .display
     @Published var displays: [DisplayChoice] = []
     @Published var selectedDisplayID: CGDirectDisplayID?
+    @Published var windows: [WindowChoice] = []
+    @Published var selectedWindowID: CGWindowID?
     @Published var cameras: [CameraChoice] = []
     @Published var mics: [MicChoice] = []
     @Published var selectedMicID: String?
@@ -29,7 +34,10 @@ final class AppState: ObservableObject {
     @Published var showsCursor = true
     @Published var fps: Int = 24
     @Published var captureQuality: CaptureQuality = .high
+    @Published var videoCodec: VideoCodecOption = .h264
     @Published var countdownDuration: CountdownDuration = .threeSeconds
+    @Published var hidesWindowWhileRecording = false
+    @Published var stopsWhenDiskIsLow = true
 
     @Published var cameraShape: CameraShape = .circle
     @Published var tileSize: Double = 220
@@ -40,6 +48,7 @@ final class AppState: ObservableObject {
     let overlay = CameraOverlayController()
     private let countdownOverlay = CountdownOverlayController()
     private let recorder = ScreenRecorder()
+    private let preferences = Preferences()
     private lazy var preflightMicMonitor = PreflightMicMonitor(
         onLevel: { sample in
             Task { @MainActor [weak self] in
@@ -71,10 +80,25 @@ final class AppState: ObservableObject {
     private var systemClippingUntil: Date?
     private var mixedAudioClippingUntil: Date?
     private var lastDiskRefreshAt: Date?
+    /// What the preflight monitor is currently listening to. Restarting it reopens an
+    /// `AVCaptureSession` and may switch the system default input, so it must only
+    /// happen when the selection actually changed.
+    private var isPreflightMicRunning = false
+    private var preflightMicDeviceID: String?
+    /// The devices the user actually chose, as opposed to whatever is plugged in now.
+    private var desiredDisplayID: CGDirectDisplayID?
+    private var desiredMicID: String?
+    private var desiredCameraID: String?
+    private var hiddenMainWindow: NSWindow?
+    private var isLoadingPreferences = true
     private var cancellables = Set<AnyCancellable>()
 
     var selectedDisplay: DisplayChoice? {
         displays.first(where: { $0.id == selectedDisplayID }) ?? displays.first
+    }
+
+    var selectedWindow: WindowChoice? {
+        windows.first(where: { $0.id == selectedWindowID })
     }
 
     var selectedMic: MicChoice? {
@@ -87,13 +111,39 @@ final class AppState: ObservableObject {
         return cameras.first(where: { $0.id == selectedDeviceID })
     }
 
+    /// Pixel dimensions of whatever is currently targeted.
+    var targetPixelSize: (width: Int, height: Int)? {
+        switch captureTargetKind {
+        case .display:
+            return selectedDisplay.map { ($0.width, $0.height) }
+        case .window:
+            return selectedWindow.map { ($0.width, $0.height) }
+        }
+    }
+
+    var targetName: String? {
+        switch captureTargetKind {
+        case .display: return selectedDisplay?.name
+        case .window: return selectedWindow?.displayName
+        }
+    }
+
+    var hasCaptureTarget: Bool {
+        targetPixelSize != nil
+    }
+
     var minimumRequiredDiskBytes: Int64 {
-        guard let display = selectedDisplay else { return 1_000_000_000 }
-        let output = captureQuality.outputSize(nativeWidth: display.width, nativeHeight: display.height)
-        let videoBitsPerSecond = Int64(output.width) * Int64(output.height) * 6
+        guard let size = targetPixelSize else { return 1_000_000_000 }
+        let output = captureQuality.outputSize(nativeWidth: size.width, nativeHeight: size.height)
+        let videoBitsPerSecond = Int64(Double(output.width * output.height) * videoCodec.bitsPerPixel)
         let audioBitsPerSecond: Int64 = 192_000
         let fiveMinutes = ((videoBitsPerSecond + audioBitsPerSecond) / 8) * 300
         return max(fiveMinutes, 1_000_000_000)
+    }
+
+    /// Floor at which an in-flight recording is stopped rather than allowed to fail.
+    private var lowDiskAbortBytes: Int64 {
+        max(minimumRequiredDiskBytes / 10, 300_000_000)
     }
 
     var hasEnoughDiskSpace: Bool {
@@ -111,7 +161,7 @@ final class AppState: ObservableObject {
     var canStartRecording: Bool {
         permissions.screenGranted
             && permissions.microphoneGranted
-            && selectedDisplay != nil
+            && hasCaptureTarget
             && selectedMic != nil
             && (mode == .screenOnly || (
                 permissions.cameraGranted
@@ -132,11 +182,7 @@ final class AppState: ObservableObject {
     }
 
     init() {
-        if let savedCountdown = UserDefaults.standard.object(forKey: "countdownDuration") as? Int,
-           let duration = CountdownDuration(rawValue: savedCountdown)
-        {
-            countdownDuration = duration
-        }
+        loadPreferences()
 
         overlay.attach(cameraManager: cameraManager)
         // Bubble nested observable changes into the control panel UI.
@@ -153,36 +199,31 @@ final class AppState: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
-        recorder.onError = { error in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                // Mic open failures are warnings; stream stop errors end the recording.
-                let message = error.localizedDescription
-                if message.localizedCaseInsensitiveContains("microphone")
-                    || message.localizedCaseInsensitiveContains("mic")
-                {
-                    self.errorMessage = message
-                    return
-                }
-                self.errorMessage = message
-                if self.recordingState.isActive {
-                    self.recordingState = .failed(message)
-                    self.stopTimer()
-                    _ = await self.recorder.stop()
-                    self.restartPreflightMicMonitoring()
-                }
+        // `[weak self]` belongs on the *outer* closure. Putting it only on the inner
+        // `Task` still captures `self` strongly to form the weak reference, closing a
+        // cycle through the recorder's stored callbacks.
+        recorder.onError = { [weak self] error in
+            Task { @MainActor in
+                self?.handleRecorderError(error)
             }
         }
-        recorder.onAudioLevel = { source, sample in
-            Task { @MainActor [weak self] in
+        recorder.onAudioLevel = { [weak self] source, sample in
+            Task { @MainActor in
                 self?.receiveAudioLevel(source, sample: sample)
             }
         }
-        recorder.onMixedAudioClipping = {
-            Task { @MainActor [weak self] in
+        recorder.onMixedAudioClipping = { [weak self] in
+            Task { @MainActor in
                 guard let self else { return }
                 self.mixedAudioClippingUntil = Date().addingTimeInterval(2)
                 self.telemetry.mixedAudioIsClipping = true
+            }
+        }
+        recorder.onWriterFailure = { [weak self] message in
+            Task { @MainActor in
+                guard let self, self.recordingState.isCapturing else { return }
+                self.errorMessage = "Recording stopped: \(message)"
+                await self.stopRecording(statusOverride: "Recording stopped — the file could not be written.")
             }
         }
 
@@ -247,22 +288,114 @@ final class AppState: ObservableObject {
             }
             .store(in: &cancellables)
 
-        $countdownDuration
-            .dropFirst()
-            .sink { duration in
-                UserDefaults.standard.set(duration.rawValue, forKey: "countdownDuration")
-            }
-            .store(in: &cancellables)
-
         NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
             .sink { [weak self] _ in
                 self?.countdownTask?.cancel()
                 self?.countdownOverlay.hide()
+                self?.savePreferences()
             }
             .store(in: &cancellables)
 
+        // The tile position is not a published property, so it has no `persist` sink.
+        // Capturing it whenever focus leaves means a force-quit or crash still keeps
+        // the layout someone just spent time arranging.
+        NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
+            .debounce(for: .milliseconds(500), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.savePreferences()
+            }
+            .store(in: &cancellables)
+
+        observePreferenceChanges()
+        installGlobalHotKeys()
         startMeterTimer()
     }
+
+    // MARK: - Preferences
+
+    private func loadPreferences() {
+        mode = preferences.decode(.mode, default: mode)
+        captureTargetKind = preferences.decode(.captureTargetKind, default: captureTargetKind)
+        captureQuality = preferences.decode(.captureQuality, default: captureQuality)
+        videoCodec = preferences.decode(.videoCodec, default: videoCodec)
+        countdownDuration = preferences.decode(.countdownDuration, default: countdownDuration)
+        cameraShape = preferences.decode(.cameraShape, default: cameraShape)
+        fps = preferences.int(.fps, default: fps)
+        showsCursor = preferences.bool(.showsCursor, default: showsCursor)
+        capturesSystemAudio = preferences.bool(.capturesSystemAudio, default: capturesSystemAudio)
+        mirrorCamera = preferences.bool(.mirrorCamera, default: mirrorCamera)
+        hidesWindowWhileRecording = preferences.bool(.hidesWindowWhileRecording, default: hidesWindowWhileRecording)
+        stopsWhenDiskIsLow = preferences.bool(.stopsWhenDiskIsLow, default: stopsWhenDiskIsLow)
+        systemGain = min(max(preferences.double(.systemGain, default: systemGain), 0), 1.5)
+        micGain = min(max(preferences.double(.micGain, default: micGain), 0), 1.5)
+        tileSize = min(max(preferences.double(.tileSize, default: tileSize), 140), 480)
+        desiredMicID = preferences.string(.selectedMicID)
+        desiredCameraID = preferences.string(.selectedCameraID)
+        desiredDisplayID = preferences.string(.selectedDisplayID).flatMap(UInt32.init)
+        selectedMicID = desiredMicID
+        cameraManager.selectedDeviceID = desiredCameraID
+        selectedDisplayID = desiredDisplayID
+        if let x = preferences.optionalDouble(.tileOriginX),
+           let y = preferences.optionalDouble(.tileOriginY)
+        {
+            overlay.restoreOrigin(CGPoint(x: x, y: y))
+        }
+        // `fps` and quality come from a menu, but a hand-edited domain could hold anything.
+        if ![24, 30, 60].contains(fps) { fps = 24 }
+        isLoadingPreferences = false
+    }
+
+    private func observePreferenceChanges() {
+        persist($mode) { $0.set($1, for: .mode) }
+        persist($captureTargetKind) { $0.set($1, for: .captureTargetKind) }
+        persist($captureQuality) { $0.set($1, for: .captureQuality) }
+        persist($videoCodec) { $0.set($1, for: .videoCodec) }
+        persist($countdownDuration) { $0.set($1, for: .countdownDuration) }
+        persist($cameraShape) { $0.set($1, for: .cameraShape) }
+        persist($fps) { $0.set($1, for: .fps) }
+        persist($showsCursor) { $0.set($1, for: .showsCursor) }
+        persist($capturesSystemAudio) { $0.set($1, for: .capturesSystemAudio) }
+        persist($mirrorCamera) { $0.set($1, for: .mirrorCamera) }
+        persist($hidesWindowWhileRecording) { $0.set($1, for: .hidesWindowWhileRecording) }
+        persist($stopsWhenDiskIsLow) { $0.set($1, for: .stopsWhenDiskIsLow) }
+        persist($tileSize) { $0.set($1, for: .tileSize) }
+        // Device IDs are deliberately absent here: they are written by `chooseDisplay`,
+        // `chooseMicrophone`, and `chooseCamera` so that an automatic fallback to
+        // whatever happens to be connected never overwrites a real choice.
+
+        // Gains move continuously while dragging; write at most a few times a second.
+        persist($systemGain.debounce(for: .milliseconds(400), scheduler: RunLoop.main)) {
+            $0.set($1, for: .systemGain)
+        }
+        persist($micGain.debounce(for: .milliseconds(400), scheduler: RunLoop.main)) {
+            $0.set($1, for: .micGain)
+        }
+    }
+
+    /// Mirrors a published property into `UserDefaults`. Writes are suppressed while
+    /// `loadPreferences` is running so restoring a value never rewrites it.
+    private func persist<P: Publisher>(
+        _ publisher: P,
+        _ write: @escaping (Preferences, P.Output) -> Void
+    ) where P.Failure == Never {
+        publisher
+            .sink { [weak self] value in
+                guard let self, !self.isLoadingPreferences else { return }
+                write(self.preferences, value)
+            }
+            .store(in: &cancellables)
+    }
+
+    /// Persists values that are not driven by a published property.
+    func savePreferences() {
+        guard !isLoadingPreferences else { return }
+        if let origin = overlay.currentOrigin {
+            preferences.set(Double(origin.x), for: .tileOriginX)
+            preferences.set(Double(origin.y), for: .tileOriginY)
+        }
+    }
+
+    // MARK: - Lifecycle
 
     func bootstrap() async {
         await permissions.refresh()
@@ -272,7 +405,7 @@ final class AppState: ObservableObject {
         }
         await refreshDevices()
         refreshDiskCapacity()
-        restartPreflightMicMonitoring()
+        recordings.refresh(in: outputDirectory)
         handleModeChange(mode)
     }
 
@@ -280,28 +413,88 @@ final class AppState: ObservableObject {
         await permissions.refresh()
         await refreshDevices()
         refreshDiskCapacity()
-        restartPreflightMicMonitoring()
+        recordings.refresh(in: outputDirectory)
+    }
+
+    /// Picking a device the user did not ask for — because theirs is unplugged right
+    /// now — must not overwrite what they chose. `desired*` holds the saved choice and
+    /// only changes when someone actually picks something; the `selected*` properties
+    /// are the live session and fall back freely.
+    private func resolveSelection<ID: Equatable>(
+        desired: ID?,
+        current: ID?,
+        available: [ID]
+    ) -> ID? {
+        if let desired, available.contains(desired) { return desired }
+        if let current, available.contains(current) { return current }
+        return available.first
     }
 
     func refreshDevices() async {
         do {
             displays = try await DisplayEnumerator.loadDisplays()
-            if selectedDisplayID == nil || !displays.contains(where: { $0.id == selectedDisplayID }) {
-                selectedDisplayID = displays.first?.id
-            }
+            selectedDisplayID = resolveSelection(
+                desired: desiredDisplayID,
+                current: selectedDisplayID,
+                available: displays.map(\.id)
+            )
         } catch {
             errorMessage = "Could not list displays: \(error.localizedDescription)"
         }
 
-        cameraManager.refreshDevices()
+        // Window enumeration is only meaningful once screen recording is allowed, and
+        // it is comparatively expensive, so skip it when a display is the target.
+        if permissions.screenGranted, captureTargetKind == .window {
+            await refreshWindows()
+        }
+
+        cameraManager.refreshDevices(preferring: desiredCameraID)
         cameras = cameraManager.devices
 
-        let micCapture = MicCapture(ring: PCMRingBuffer(capacity: 1024))
-        mics = micCapture.availableInputs()
-        if selectedMicID == nil {
-            selectedMicID = mics.first?.id
-        }
+        mics = MicCapture.availableInputs()
+        selectedMicID = resolveSelection(
+            desired: desiredMicID,
+            current: selectedMicID,
+            available: mics.map(\.id)
+        )
         restartPreflightMicMonitoring()
+    }
+
+    // MARK: - Explicit device choices
+
+    /// Called from the pickers. Unlike the automatic fallbacks in `refreshDevices`,
+    /// these record the choice as the one to restore next launch.
+    func chooseDisplay(_ id: CGDirectDisplayID?) {
+        desiredDisplayID = id
+        selectedDisplayID = id
+        preferences.set(id.map(String.init), for: .selectedDisplayID)
+    }
+
+    func chooseMicrophone(_ id: String?) {
+        desiredMicID = id
+        selectedMicID = id
+        preferences.set(id, for: .selectedMicID)
+    }
+
+    func chooseCamera(_ id: String?) {
+        desiredCameraID = id
+        cameraManager.selectedDeviceID = id
+        cameraManager.restartIfNeeded()
+        preferences.set(id, for: .selectedCameraID)
+        if mode == .streaming {
+            overlay.show()
+        }
+    }
+
+    func refreshWindows() async {
+        do {
+            windows = try await WindowEnumerator.loadWindows()
+            if selectedWindowID == nil || !windows.contains(where: { $0.id == selectedWindowID }) {
+                selectedWindowID = windows.first?.id
+            }
+        } catch {
+            errorMessage = "Could not list windows: \(error.localizedDescription)"
+        }
     }
 
     func handleModeChange(_ mode: CaptureMode) {
@@ -323,16 +516,30 @@ final class AppState: ObservableObject {
             } else {
                 // Still place the tile shell; camera fills in once allowed.
                 overlay.show()
-                Task {
-                    await permissions.request(.camera)
-                    if self.permissions.cameraGranted {
-                        self.cameraManager.start()
-                        self.overlay.show()
-                    }
+                Task { [weak self] in
+                    await self?.permissions.request(.camera)
+                    guard let self, self.permissions.cameraGranted else { return }
+                    self.cameraManager.start()
+                    self.overlay.show()
                 }
             }
         }
     }
+
+    // MARK: - Global shortcuts
+
+    private func installGlobalHotKeys() {
+        let registered = GlobalHotKeyCenter.shared.register { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .toggleRecording: self.toggleRecording()
+            case .togglePause: self.togglePause()
+            }
+        }
+        hotKeysActive = registered
+    }
+
+    // MARK: - Recording control
 
     func toggleRecording() {
         switch recordingState {
@@ -394,7 +601,7 @@ final class AppState: ObservableObject {
                 statusMessage = "Recording starts in \(remaining)…"
                 countdownOverlay.show(
                     remaining: remaining,
-                    displayID: selectedDisplay?.id
+                    displayID: countdownDisplayID
                 )
                 do {
                     try await Task.sleep(for: .seconds(1))
@@ -407,6 +614,19 @@ final class AppState: ObservableObject {
             countdownTask = nil
             recordingState = .starting
             await startRecording()
+        }
+    }
+
+    /// Where the countdown HUD belongs — the recorded display, or the display holding
+    /// the recorded window.
+    private var countdownDisplayID: CGDirectDisplayID? {
+        switch captureTargetKind {
+        case .display:
+            return selectedDisplay?.id
+        case .window:
+            guard let frame = selectedWindow?.appKitFrame else { return selectedDisplay?.id }
+            let screen = NSScreen.screens.first { $0.frame.intersects(frame) }
+            return (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
         }
     }
 
@@ -434,14 +654,36 @@ final class AppState: ObservableObject {
             failRecordingStart("Microphone permission is required.")
             return
         }
-        guard let display = selectedDisplay else {
-            failRecordingStart("Select a display to capture.")
-            return
-        }
         guard selectedMic != nil else {
             failRecordingStart("Select an available microphone.")
             return
         }
+
+        let target: CaptureTarget
+        let contentFrame: CGRect
+        switch captureTargetKind {
+        case .display:
+            guard let display = selectedDisplay else {
+                failRecordingStart("Select a display to capture.")
+                return
+            }
+            target = .display(display.scDisplay)
+            contentFrame = display.appKitFrame
+        case .window:
+            // Re-resolve: the chosen window may have closed while the panel sat open.
+            // Pin the intended ID first — `refreshWindows` falls back to the first
+            // window when a selection disappears, and silently recording a different
+            // app's window is far worse than refusing to start.
+            let intendedWindowID = selectedWindowID
+            await refreshWindows()
+            guard let window = windows.first(where: { $0.id == intendedWindowID }) else {
+                failRecordingStart("That window is no longer open. Pick another one.")
+                return
+            }
+            target = .window(window.scWindow)
+            contentFrame = window.appKitFrame
+        }
+
         guard hasEnoughDiskSpace else {
             let formatter = ByteCountFormatter()
             formatter.allowedUnits = [.useGB, .useMB]
@@ -476,18 +718,8 @@ final class AppState: ObservableObject {
         }
 
         await preflightMicMonitor.stopAndWait()
-        telemetry.microphoneLevel = .silent
-        telemetry.systemAudioLevel = .silent
-        microphoneMonitorStartedAt = Date()
-        systemMonitorStartedAt = capturesSystemAudio ? Date() : nil
-        lastMicrophoneSampleAt = nil
-        lastSystemSampleAt = nil
-        lastMicrophoneSignalAt = nil
-        lastSystemSignalAt = nil
-        lastMeterPublicationAt = nil
-        microphoneSignalDetectedSinceStart = false
-        mixedAudioClippingUntil = nil
-        telemetry.mixedAudioIsClipping = false
+        isPreflightMicRunning = false
+        resetAudioHealthTracking()
 
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
@@ -496,33 +728,37 @@ final class AppState: ObservableObject {
 
         // Exclude ALL StreamCap windows from the display capture — the camera tile is
         // software-composited into frames so recordings never pick up window chrome.
+        //
+        // `windowNumber` is a signed `Int`, and AppKit uses out-of-range sentinels for
+        // windows the window server never gave a real slot: `NSStatusBarWindow` reports
+        // 4294967296, exactly one past `UInt32.max`. `CGWindowID` is a `UInt32`, so a
+        // plain conversion traps. Such windows have no window-server ID to exclude
+        // anyway, so skipping them loses nothing.
         var exclude = Set<CGWindowID>()
         for window in NSApp.windows {
-            exclude.insert(CGWindowID(window.windowNumber))
+            guard let windowID = CGWindowID(exactly: window.windowNumber) else { continue }
+            exclude.insert(windowID)
         }
 
         let useComposite = mode == .streaming
-        let displayPointSize = display.scDisplay.frame.size
-        let displayOrigin = display.scDisplay.frame.origin
-        let camera = cameraManager
         let overlayRef = overlay
 
         let config = RecorderConfiguration(
-            display: display.scDisplay,
+            target: target,
             excludeWindowIDs: exclude,
-            includeWindowIDs: [],
             capturesSystemAudio: capturesSystemAudio,
             fps: fps,
             quality: captureQuality,
+            codec: videoCodec,
             showsCursor: showsCursor,
             systemGain: Float(systemGain),
             micGain: Float(micGain),
             selectedMicID: selectedMicID,
             outputURL: url,
             compositeCamera: useComposite,
-            cameraFrameProvider: useComposite ? { camera.latestFrame() } : nil,
+            cameraFrameProvider: useComposite ? { [cameraManager] in cameraManager.latestFrame() } : nil,
             tileLayoutProvider: useComposite ? {
-                overlayRef.layoutSnapshot(displayOrigin: displayOrigin, displayPointSize: displayPointSize)
+                overlayRef.layoutSnapshot(contentFrame: contentFrame)
             } : nil
         )
 
@@ -531,6 +767,7 @@ final class AppState: ObservableObject {
             recordingState = .recording
             lastOutputURL = url
             startTimer()
+            hideMainWindowIfRequested()
             let micLabel = recorder.activeMicName.isEmpty ? "mic" : recorder.activeMicName
             statusMessage = capturesSystemAudio
                 ? "Recording… (system + \(micLabel))"
@@ -551,7 +788,28 @@ final class AppState: ObservableObject {
         restartPreflightMicMonitoring()
     }
 
-    func stopRecording() async {
+    private func handleRecorderError(_ error: Error) {
+        let message = error.localizedDescription
+        errorMessage = message
+        // A microphone that would not open is a warning: system audio and video keep
+        // recording, and the mix simply has no narration.
+        if let recorderError = error as? ScreenRecorderError, recorderError.isRecoverable {
+            return
+        }
+        guard recordingState.isActive else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            self.recordingState = .failed(message)
+            self.stopTimer()
+            _ = await self.recorder.stop()
+            self.showMainWindowIfHidden()
+            self.restartPreflightMicMonitoring()
+            self.recordings.refresh(in: self.outputDirectory)
+        }
+    }
+
+    func stopRecording(statusOverride: String? = nil) async {
+        guard recordingState != .stopping else { return }
         recordingState = .stopping
         statusMessage = "Finalizing…"
         let url = await recorder.stop()
@@ -561,25 +819,74 @@ final class AppState: ObservableObject {
         telemetry.systemAudioHealth = .inactive
         mixedAudioClippingUntil = nil
         telemetry.mixedAudioIsClipping = false
+        showMainWindowIfHidden()
         restartPreflightMicMonitoring()
         refreshDiskCapacity()
         if let url {
             lastOutputURL = url
-            statusMessage = "Saved \(url.lastPathComponent)"
+            statusMessage = statusOverride ?? "Saved \(url.lastPathComponent)"
         } else {
-            statusMessage = "Recording stopped."
+            statusMessage = statusOverride ?? "Recording stopped."
+        }
+        recordings.refresh(in: outputDirectory)
+    }
+
+    // MARK: - Window visibility
+
+    /// The SwiftUI control panel. Matched on window traits rather than title so a
+    /// localized or renamed window still resolves, while the floating camera tile,
+    /// the countdown HUD, and the status-bar window are all skipped.
+    private var mainWindow: NSWindow? {
+        NSApp.windows.first { window in
+            !(window is NSPanel)
+                && window.styleMask.contains(.titled)
+                && window.canBecomeMain
         }
     }
+
+    private func hideMainWindowIfRequested() {
+        guard hidesWindowWhileRecording, let window = mainWindow, window.isVisible else { return }
+        hiddenMainWindow = window
+        window.orderOut(nil)
+    }
+
+    func showMainWindowIfHidden() {
+        guard let window = hiddenMainWindow else { return }
+        hiddenMainWindow = nil
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Brings the control panel back from the menu bar or a shortcut.
+    func activateControlPanel() {
+        showMainWindowIfHidden()
+        if let window = mainWindow {
+            window.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - Output helpers
 
     func revealLastOutput() {
         guard let lastOutputURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([lastOutputURL])
     }
 
+    /// Drops "Reveal last" when that file has just been trashed, so the menu item and
+    /// button stop pointing at something that is no longer there.
+    func forgetOutput(_ url: URL) {
+        guard lastOutputURL == url else { return }
+        lastOutputURL = nil
+        statusMessage = nil
+    }
+
     func openOutputFolder() {
         try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
         NSWorkspace.shared.open(outputDirectory)
     }
+
+    // MARK: - Timers
 
     private func startTimer() {
         elapsedBeforeActiveSegment = 0
@@ -618,14 +925,26 @@ final class AppState: ObservableObject {
         elapsedBeforeActiveSegment = 0
     }
 
-    private func restartPreflightMicMonitoring() {
+    // MARK: - Microphone preflight
+
+    private func restartPreflightMicMonitoring(force: Bool = false) {
         guard !recordingState.isActive else { return }
         guard permissions.microphoneGranted, selectedMic != nil else {
             telemetry.microphoneLevel = .silent
             telemetry.microphoneHealth = .unavailable
+            isPreflightMicRunning = false
             preflightMicMonitor.requestStop()
             return
         }
+
+        // Device refreshes fire from several sources at once (hot-plug, screen change,
+        // app activation). Reopening the input each time audibly re-routes Bluetooth
+        // headsets, so only restart when the selection actually changed.
+        if !force, isPreflightMicRunning, preflightMicDeviceID == selectedMicID {
+            return
+        }
+        isPreflightMicRunning = true
+        preflightMicDeviceID = selectedMicID
 
         preflightMicError = nil
         telemetry.microphoneLevel = .silent
@@ -638,6 +957,23 @@ final class AppState: ObservableObject {
         microphoneClippingUntil = nil
         preflightMicMonitor.start(deviceID: selectedMicID)
     }
+
+    private func resetAudioHealthTracking() {
+        telemetry.microphoneLevel = .silent
+        telemetry.systemAudioLevel = .silent
+        microphoneMonitorStartedAt = Date()
+        systemMonitorStartedAt = capturesSystemAudio ? Date() : nil
+        lastMicrophoneSampleAt = nil
+        lastSystemSampleAt = nil
+        lastMicrophoneSignalAt = nil
+        lastSystemSignalAt = nil
+        lastMeterPublicationAt = nil
+        microphoneSignalDetectedSinceStart = false
+        mixedAudioClippingUntil = nil
+        telemetry.mixedAudioIsClipping = false
+    }
+
+    // MARK: - Audio metering
 
     private func receiveAudioLevel(_ source: AudioMeterSource, sample: AudioLevelSample) {
         let now = Date()
@@ -693,13 +1029,34 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 let now = Date()
                 self.updateAudioHealth(at: now)
-                if self.lastDiskRefreshAt.map({ now.timeIntervalSince($0) >= 10 }) ?? true {
+                // Watch the disk more closely while writing to it.
+                let interval: TimeInterval = self.recordingState == .recording ? 3 : 10
+                if self.lastDiskRefreshAt.map({ now.timeIntervalSince($0) >= interval }) ?? true {
                     self.refreshDiskCapacity()
+                    self.stopIfDiskIsCriticallyLow()
                 }
             }
         }
         meterTimer = timer
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// A full disk makes `AVAssetWriter` fail, which loses the tail of the recording.
+    /// Stopping cleanly a little early keeps the file playable.
+    private func stopIfDiskIsCriticallyLow() {
+        guard stopsWhenDiskIsLow,
+              recordingState == .recording || recordingState == .paused,
+              let available = availableDiskBytes,
+              available < lowDiskAbortBytes
+        else { return }
+
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useGB, .useMB]
+        formatter.countStyle = .file
+        errorMessage = "Stopped recording — only \(formatter.string(fromByteCount: available)) of disk space is left."
+        Task { [weak self] in
+            await self?.stopRecording(statusOverride: "Recording stopped to protect the file — disk almost full.")
+        }
     }
 
     private func shouldPublishMeter(at now: Date) -> Bool {

@@ -27,6 +27,7 @@ struct ContentView: View {
                         audioCard
                         optionsCard
                         preflightCard
+                        recordingsCard
                     }
                     .padding(22)
                     .padding(.bottom, 4)
@@ -186,19 +187,80 @@ struct ContentView: View {
     private var sourceCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             sectionLabel("Capture source")
-            labeledPicker("Display", selection: Binding(
-                get: { app.selectedDisplayID ?? app.displays.first?.id ?? 0 },
-                set: { app.selectedDisplayID = $0 }
-            )) {
-                ForEach(app.displays) { display in
-                    Text("\(display.name) · \(display.width)×\(display.height)")
-                        .tag(display.id)
+
+            Picker("Record", selection: $app.captureTargetKind) {
+                ForEach(CaptureTargetKind.allCases) { kind in
+                    Text(kind.rawValue).tag(kind)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .onChange(of: app.captureTargetKind) { _, kind in
+                if kind == .window {
+                    Task { await app.refreshWindows() }
+                }
+            }
+            Text(app.captureTargetKind.subtitle)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+
+            switch app.captureTargetKind {
+            case .display:
+                labeledPicker("Display", selection: Binding(
+                    get: { app.selectedDisplayID ?? app.displays.first?.id ?? 0 },
+                    set: { app.chooseDisplay($0) }
+                )) {
+                    ForEach(app.displays) { display in
+                        Text("\(display.name) · \(display.width)×\(display.height)")
+                            .tag(display.id)
+                    }
+                }
+            case .window:
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Window")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.7))
+                        Spacer()
+                        Button("Refresh") {
+                            Task { await app.refreshWindows() }
+                        }
+                        .buttonStyle(GhostButtonStyle())
+                    }
+                    Picker("Window", selection: Binding(
+                        get: { app.selectedWindowID ?? app.windows.first?.id ?? 0 },
+                        set: { app.selectedWindowID = $0 }
+                    )) {
+                        ForEach(app.windows) { window in
+                            Text(window.displayName).tag(window.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                    )
+                    if app.windows.isEmpty {
+                        Text("No shareable windows found. Open the app you want to record, then tap Refresh.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("Only this window is recorded — other windows on top of it are not.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.45))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
             labeledPicker("Microphone", selection: Binding(
                 get: { app.selectedMicID ?? app.mics.first?.id ?? "" },
-                set: { app.selectedMicID = $0 }
+                set: { app.chooseMicrophone($0) }
             )) {
                 ForEach(app.mics) { mic in
                     Text(mic.name).tag(mic.id)
@@ -208,13 +270,7 @@ struct ContentView: View {
             if app.mode == .streaming {
                 labeledPicker("Camera", selection: Binding(
                     get: { app.cameraManager.selectedDeviceID ?? app.cameras.first?.id ?? "" },
-                    set: {
-                        app.cameraManager.selectedDeviceID = $0
-                        app.cameraManager.restartIfNeeded()
-                        if app.mode == .streaming {
-                            app.overlay.show()
-                        }
-                    }
+                    set: { app.chooseCamera($0) }
                 )) {
                     ForEach(app.cameras) { cam in
                         Text(cam.name).tag(cam.id)
@@ -321,14 +377,30 @@ struct ContentView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.4))
                 if app.captureQuality == .native,
-                   let display = app.selectedDisplay,
-                   max(display.width, display.height) > 1_920
+                   let size = app.targetPixelSize,
+                   max(size.width, size.height) > 1_920
                 {
                     Label("Native resolution uses substantially more CPU and power.", systemImage: "bolt.trianglebadge.exclamationmark")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.orange)
                 }
             }
+
+            HStack {
+                Text("Video codec")
+                    .foregroundStyle(.white.opacity(0.8))
+                Spacer()
+                Picker("Video codec", selection: $app.videoCodec) {
+                    ForEach(VideoCodecOption.allCases) { codec in
+                        Text(codec.rawValue).tag(codec)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 110)
+            }
+            Text(app.videoCodec.detail)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.4))
 
             HStack {
                 Text("Frame rate")
@@ -356,6 +428,15 @@ struct ContentView: View {
             }
             Toggle("Show cursor", isOn: $app.showsCursor)
                 .foregroundStyle(.white.opacity(0.85))
+            Toggle("Hide this window while recording", isOn: $app.hidesWindowWhileRecording)
+                .foregroundStyle(.white.opacity(0.85))
+            Toggle("Stop automatically when the disk is nearly full", isOn: $app.stopsWhenDiskIsLow)
+                .foregroundStyle(.white.opacity(0.85))
+            Text("Stopping early keeps the file playable; letting the disk fill does not.")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.4))
+                .fixedSize(horizontal: false, vertical: true)
+
             HStack {
                 Button("Open Movies/StreamCap") {
                     app.openOutputFolder()
@@ -375,6 +456,17 @@ struct ContentView: View {
         .opacity(configurationLocked ? 0.6 : 1)
     }
 
+    private var recordingsCard: some View {
+        // Its own view so library updates (which arrive asynchronously as durations
+        // load) redraw the list without invalidating the whole control panel.
+        RecordingsCard(
+            library: app.recordings,
+            directory: app.outputDirectory,
+            onError: { app.errorMessage = $0 },
+            onDeleted: { app.forgetOutput($0) }
+        )
+    }
+
     private var preflightCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -391,8 +483,8 @@ struct ContentView: View {
             }
 
             PreflightRow(
-                icon: "display",
-                title: "Screen",
+                icon: app.captureTargetKind == .window ? "macwindow" : "display",
+                title: app.captureTargetKind == .window ? "Window" : "Screen",
                 detail: screenPreflightDetail,
                 state: screenPreflightState
             )
@@ -519,13 +611,20 @@ struct ContentView: View {
                     .foregroundStyle(footerStatusColor)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Text("Recordings save to ~/Movies/StreamCap")
+                Text(idleFooterText)
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.35))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(.bottom, 8)
+    }
+
+    private var idleFooterText: String {
+        guard app.hotKeysActive else { return "Recordings save to ~/Movies/StreamCap" }
+        let start = GlobalHotKeyCenter.Action.toggleRecording.displayName
+        let pause = GlobalHotKeyCenter.Action.togglePause.displayName
+        return "\(start) start/stop · \(pause) pause — works from any app"
     }
 
     private var footerStatusIcon: String {
@@ -549,12 +648,13 @@ struct ContentView: View {
 
     private var screenPreflightState: PreflightIndicator {
         guard app.permissions.screenGranted else { return .error }
-        return app.selectedDisplay == nil ? .error : .ready
+        return app.hasCaptureTarget ? .ready : .error
     }
 
     private var screenPreflightDetail: String {
         guard app.permissions.screenGranted else { return "Screen recording permission required" }
-        return app.selectedDisplay.map { "\($0.name) ready" } ?? "No display available"
+        if let name = app.targetName { return "\(name) ready" }
+        return app.captureTargetKind == .window ? "No window selected" : "No display available"
     }
 
     private var cameraPreflightState: PreflightIndicator {
@@ -675,19 +775,112 @@ struct ContentView: View {
     }
 
     private func qualityLabel(_ quality: CaptureQuality) -> String {
-        guard let display = app.selectedDisplay else {
+        guard let size = app.targetPixelSize else {
             return "\(quality.rawValue) · \(quality.detail)"
         }
-        let out = quality.outputSize(nativeWidth: display.width, nativeHeight: display.height)
+        let out = quality.outputSize(nativeWidth: size.width, nativeHeight: size.height)
         return "\(quality.rawValue) · \(out.width)×\(out.height)"
     }
 
     private var qualityFootnote: String {
-        guard let display = app.selectedDisplay else {
+        guard let size = app.targetPixelSize else {
             return app.captureQuality.detail
         }
-        let out = app.captureQuality.outputSize(nativeWidth: display.width, nativeHeight: display.height)
-        return "Source display \(display.width)×\(display.height) → record \(out.width)×\(out.height). \(app.captureQuality.detail)."
+        let out = app.captureQuality.outputSize(nativeWidth: size.width, nativeHeight: size.height)
+        let sourceLabel = app.captureTargetKind == .window ? "Source window" : "Source display"
+        return "\(sourceLabel) \(size.width)×\(size.height) → record \(out.width)×\(out.height). \(app.captureQuality.detail)."
+    }
+}
+
+private struct RecordingsCard: View {
+    @ObservedObject var library: RecordingLibrary
+    let directory: URL
+    let onError: (String) -> Void
+    let onDeleted: (URL) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("RECENT RECORDINGS")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .tracking(1.1)
+                    .foregroundStyle(.white.opacity(0.4))
+                Spacer()
+                Button("Refresh") {
+                    library.refresh(in: directory)
+                }
+                .buttonStyle(GhostButtonStyle())
+            }
+
+            if library.entries.isEmpty {
+                Text("Nothing recorded yet. Finished files land in ~/Movies/StreamCap.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(library.entries) { entry in
+                    RecordingRow(
+                        entry: entry,
+                        onOpen: { library.open(entry) },
+                        onReveal: { library.reveal(entry) },
+                        onDelete: {
+                            do {
+                                try library.moveToTrash(entry)
+                                onDeleted(entry.url)
+                            } catch {
+                                onError("Could not move \(entry.name) to the Trash: \(error.localizedDescription)")
+                            }
+                        }
+                    )
+                }
+            }
+        }
+        .cardStyle()
+    }
+}
+
+private struct RecordingRow: View {
+    let entry: RecordingEntry
+    let onOpen: () -> Void
+    let onReveal: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "film")
+                .foregroundStyle(.white.opacity(0.6))
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(entry.name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(entry.subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.48))
+            }
+            Spacer(minLength: 8)
+            if isHovering {
+                Button("Open", action: onOpen)
+                    .buttonStyle(GhostButtonStyle())
+                Button("Reveal", action: onReveal)
+                    .buttonStyle(GhostButtonStyle())
+                Button {
+                    onDelete()
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(GhostButtonStyle())
+                .help("Move to Trash")
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(entry.name), \(entry.subtitle)")
     }
 }
 
@@ -720,8 +913,7 @@ private struct LiveBadge: View {
     }
 
     private var timeString: String {
-        let total = Int(telemetry.elapsed)
-        return String(format: "%02d:%02d", total / 60, total % 60)
+        telemetry.elapsed.recordingClockString
     }
 }
 
@@ -744,8 +936,7 @@ private struct RecordButtonTitle: View {
         case .starting:
             return "Starting…"
         case .recording, .paused:
-            let total = Int(telemetry.elapsed)
-            return String(format: "Stop · %02d:%02d", total / 60, total % 60)
+            return "Stop · \(telemetry.elapsed.recordingClockString)"
         case .stopping:
             return "Saving…"
         }

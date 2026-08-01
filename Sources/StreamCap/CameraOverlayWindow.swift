@@ -17,9 +17,22 @@ final class CameraOverlayController: ObservableObject {
     private weak var cameraManager: CameraManager?
     /// Latest geometry readable from the video queue without hopping to MainActor.
     private let geometry = TileGeometryBox()
+    /// Where the tile was left last time, so a familiar layout survives relaunches.
+    private var restoredOrigin: CGPoint?
 
     func attach(cameraManager: CameraManager) {
         self.cameraManager = cameraManager
+    }
+
+    /// Seeds the saved position. Called before the panel exists, so it is applied
+    /// when the tile is first shown.
+    func restoreOrigin(_ origin: CGPoint?) {
+        restoredOrigin = origin
+    }
+
+    /// Current tile origin in AppKit screen points, for persisting across launches.
+    var currentOrigin: CGPoint? {
+        panel?.frame.origin
     }
 
     func show() {
@@ -65,9 +78,10 @@ final class CameraOverlayController: ObservableObject {
         panel?.frame ?? geometry.currentFrame
     }
 
-    /// Thread-safe snapshot for the recorder's video callback.
-    nonisolated func layoutSnapshot(displayOrigin: CGPoint, displayPointSize: CGSize) -> FrameCompositor.TileLayout {
-        geometry.layout(displayOrigin: displayOrigin, displayPointSize: displayPointSize)
+    /// Thread-safe snapshot for the recorder's video callback. `contentFrame` is the
+    /// captured display or window in AppKit screen points.
+    nonisolated func layoutSnapshot(contentFrame: CGRect) -> FrameCompositor.TileLayout {
+        geometry.layout(contentFrame: contentFrame)
     }
 
     private func tilePixelSize() -> CGSize {
@@ -75,18 +89,34 @@ final class CameraOverlayController: ObservableObject {
     }
 
     private func positionDefault() {
-        guard let panel, let screen = NSScreen.main else { return }
+        guard let panel else { return }
         let size = tilePixelSize()
+        if let restoredOrigin, Self.isOnAnyScreen(origin: restoredOrigin, size: size) {
+            panel.setFrameOrigin(restoredOrigin)
+            return
+        }
+        guard let screen = NSScreen.main else { return }
         let visible = screen.visibleFrame
         panel.setFrameOrigin(NSPoint(x: visible.maxX - size.width - 28, y: visible.minY + 28))
+    }
+
+    /// A saved position becomes unreachable when a display is unplugged; fall back
+    /// to the default corner rather than stranding the tile off-screen.
+    private static func isOnAnyScreen(origin: CGPoint, size: CGSize) -> Bool {
+        let frame = CGRect(origin: origin, size: size)
+        return NSScreen.screens.contains { $0.frame.intersects(frame) }
     }
 
     private func applyChrome() {
         guard let panel else { return }
         let size = tilePixelSize()
         panel.configure(shape: shape, size: size, mirror: mirror)
+        // Capture values, never `self`: the panel holds this closure, so capturing the
+        // controller would form a retain cycle and read main-actor state off the main queue.
+        let shape = shape
+        let mirror = mirror
         panel.onFrameChanged = { [geometry] frame in
-            geometry.update(frame: frame, shape: self.shape, mirror: self.mirror, size: size)
+            geometry.update(frame: frame, shape: shape, mirror: mirror, size: size)
         }
         geometry.update(frame: panel.frame, shape: shape, mirror: mirror, size: size)
     }
@@ -132,7 +162,7 @@ final class TileGeometryBox: @unchecked Sendable {
         return frame
     }
 
-    func layout(displayOrigin: CGPoint, displayPointSize: CGSize) -> FrameCompositor.TileLayout {
+    func layout(contentFrame: CGRect) -> FrameCompositor.TileLayout {
         lock.lock()
         let f = frame
         let s = shape
@@ -145,9 +175,12 @@ final class TileGeometryBox: @unchecked Sendable {
         return FrameCompositor.TileLayout(
             shape: s,
             sizeInPoints: sz,
-            originInPoints: CGPoint(x: f.minX - displayOrigin.x, y: f.minY - displayOrigin.y),
+            originInPoints: CGPoint(
+                x: f.minX - contentFrame.minX,
+                y: f.minY - contentFrame.minY
+            ),
             mirror: m,
-            displayPointSize: displayPointSize
+            contentPointSize: contentFrame.size
         )
     }
 }
@@ -209,6 +242,24 @@ final class CameraTilePanel: NSPanel {
         handleLayer.fillColor = NSColor.white.withAlphaComponent(0.4).cgColor
         handleLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
         rootView.layer?.addSublayer(handleLayer)
+
+        // `performDrag(with:)` blocks until the mouse is released and moves the window
+        // without routing through `setFrame(_:display:)`. Without this observer the
+        // recorded tile would snap to its new position only after the drag ended.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(windowDidMove),
+            name: NSWindow.didMoveNotification,
+            object: self
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func windowDidMove() {
+        onFrameChanged?(frame)
     }
 
     func bind(session: AVCaptureSession) {
@@ -301,6 +352,11 @@ final class CameraTilePanel: NSPanel {
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         super.setFrame(frameRect, display: flag)
         onFrameChanged?(frameRect)
+    }
+
+    override func setFrameOrigin(_ point: NSPoint) {
+        super.setFrameOrigin(point)
+        onFrameChanged?(frame)
     }
 }
 

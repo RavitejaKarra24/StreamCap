@@ -13,9 +13,11 @@ struct Preferences {
         case countdownDuration
         case showsCursor
         case capturesSystemAudio
+        case reducesMicNoise
         case systemGain
         case micGain
         case cameraShape
+        case cameraLayout
         case tileSize
         case mirrorCamera
         case selectedDisplayID
@@ -25,6 +27,22 @@ struct Preferences {
         case stopsWhenDiskIsLow
         case tileOriginX
         case tileOriginY
+        case regionDisplayID
+        case regionX
+        case regionY
+        case regionWidth
+        case regionHeight
+        case polishEnabled
+        case polishAutoZoom
+        case polishZoomStrength
+        case polishClickHighlights
+        case polishMotionBlur
+        case polishBackground
+        case polishPadding
+        case polishShadow
+        case polishSpeed
+        case hotKeyToggleRecording
+        case hotKeyTogglePause
     }
 
     private let defaults: UserDefaults

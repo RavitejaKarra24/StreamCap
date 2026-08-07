@@ -53,7 +53,8 @@ final class RecordingLibrary: ObservableObject {
         )) ?? []
 
         let found = contents
-            .filter { $0.pathExtension.lowercased() == "mp4" }
+            // GIF exports belong in the list; the cursor-track `.json` sidecars do not.
+            .filter { ["mp4", "gif"].contains($0.pathExtension.lowercased()) }
             .compactMap { url -> RecordingEntry? in
                 let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
                 return RecordingEntry(

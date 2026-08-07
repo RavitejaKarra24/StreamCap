@@ -23,6 +23,8 @@ final class MicCapture: NSObject, @unchecked Sendable {
 
     private var converter: AVAudioConverter?
     private var converterInFormat: AVAudioFormat?
+    /// Touched only on `sampleQueue`, like the converter.
+    private lazy var noiseSuppressor = NoiseSuppressor()
     /// Read and written only on `sampleQueue`.
     private var isPaused = false
     private let targetFormat: AVAudioFormat
@@ -32,6 +34,10 @@ final class MicCapture: NSObject, @unchecked Sendable {
     /// Set before `start(deviceID:)` and left alone afterwards — live gain is applied
     /// at mix time in `ScreenRecorder`, so the capture callback reads a constant here.
     var gain: Float = 1.0
+    /// Set before `start(deviceID:)`. Toggling it mid-recording is not supported: the
+    /// suppressor has to relearn the room's noise floor, and doing that under a live
+    /// mix would audibly duck the first fifth of a second.
+    var reducesNoise = false
     var onLevel: (@Sendable (AudioLevelSample) -> Void)?
     private(set) var sampleRate: Double = MicCapture.targetSampleRate
     private(set) var didReceiveAudio = false
@@ -167,7 +173,12 @@ final class MicCapture: NSObject, @unchecked Sendable {
 
         converter = nil
         converterInFormat = nil
-        sampleQueue.sync { isPaused = false }
+        // Both the converter and the suppressor are sample-queue state; clearing the
+        // noise floor here stops one room's tone from leaking into the next recording.
+        sampleQueue.sync {
+            isPaused = false
+            noiseSuppressor?.reset()
+        }
         didReceiveAudio = false
         activeDeviceName = captureDevice.localizedName
         ring.reset()
@@ -212,7 +223,12 @@ final class MicCapture: NSObject, @unchecked Sendable {
         session.commitConfiguration()
         converter = nil
         converterInFormat = nil
-        sampleQueue.sync { isPaused = false }
+        // Both the converter and the suppressor are sample-queue state; clearing the
+        // noise floor here stops one room's tone from leaking into the next recording.
+        sampleQueue.sync {
+            isPaused = false
+            noiseSuppressor?.reset()
+        }
         isRunning = false
         didReceiveAudio = false
         activeDeviceName = ""
@@ -246,24 +262,42 @@ extension MicCapture: AVCaptureAudioDataOutputSampleBufferDelegate {
               let data = converted.floatChannelData
         else { return }
 
-        let frames = Int(converted.frameLength)
-        guard frames > 0 else { return }
-        let src = data[0]
+        let convertedFrames = Int(converted.frameLength)
+        guard convertedFrames > 0 else { return }
         let g = gain
 
-        emitLevelIfNeeded(samples: src, count: frames)
+        // Noise reduction runs before metering so the meter shows what is actually
+        // being written, not a louder signal the file will never contain.
+        var cleaned: [Float]?
+        if reducesNoise, let noiseSuppressor {
+            cleaned = noiseSuppressor.process(data[0], count: convertedFrames)
+            // The suppressor withholds samples while its first frame fills; there is
+            // simply nothing to write yet.
+            if cleaned?.isEmpty == true { return }
+        }
 
-        if abs(g - 1) < 0.0001 {
-            ring.write(src, count: frames)
+        let write: (UnsafePointer<Float>, Int) -> Void = { [ring] src, frames in
+            self.emitLevelIfNeeded(samples: src, count: frames)
+            if abs(g - 1) < 0.0001 {
+                ring.write(src, count: frames)
+            } else {
+                var scaled = [Float](repeating: 0, count: frames)
+                for i in 0..<frames {
+                    let s = src[i] * g
+                    scaled[i] = min(1, max(-1, s))
+                }
+                scaled.withUnsafeBufferPointer { ptr in
+                    if let base = ptr.baseAddress { ring.write(base, count: frames) }
+                }
+            }
+        }
+
+        if let cleaned {
+            cleaned.withUnsafeBufferPointer { ptr in
+                if let base = ptr.baseAddress { write(base, cleaned.count) }
+            }
         } else {
-            var scaled = [Float](repeating: 0, count: frames)
-            for i in 0..<frames {
-                let s = src[i] * g
-                scaled[i] = min(1, max(-1, s))
-            }
-            scaled.withUnsafeBufferPointer { ptr in
-                if let base = ptr.baseAddress { ring.write(base, count: frames) }
-            }
+            write(data[0], convertedFrames)
         }
 
         if !didReceiveAudio {
@@ -271,7 +305,7 @@ extension MicCapture: AVCaptureAudioDataOutputSampleBufferDelegate {
             NSLog(
                 "StreamCap: mic first buffer device='%@' frames=%d srcRate=%.0f ch=%d",
                 activeDeviceName,
-                frames,
+                convertedFrames,
                 pcm.format.sampleRate,
                 pcm.format.channelCount
             )

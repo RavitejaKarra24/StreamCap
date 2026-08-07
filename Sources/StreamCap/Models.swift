@@ -32,10 +32,57 @@ enum CameraShape: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// What the recorder points at: a whole display, or one window on its own.
+/// Where the camera tile sits. `floating` is the draggable bubble; the rest pin it to
+/// a corner of whatever is being recorded and recompute on every size change, so the
+/// tile stays put when the target or the tile size changes.
+enum CameraLayout: String, CaseIterable, Identifiable, Sendable {
+    case floating = "Floating"
+    case bottomRight = "Bottom right"
+    case bottomLeft = "Bottom left"
+    case topRight = "Top right"
+    case topLeft = "Top left"
+
+    var id: String { rawValue }
+
+    var isPinned: Bool { self != .floating }
+
+    var symbolName: String {
+        switch self {
+        case .floating: return "hand.draw"
+        case .bottomRight: return "arrow.down.right.square"
+        case .bottomLeft: return "arrow.down.left.square"
+        case .topRight: return "arrow.up.right.square"
+        case .topLeft: return "arrow.up.left.square"
+        }
+    }
+
+    /// Tile origin in AppKit points. `content` is the recorded area's frame in that
+    /// same space, so a pinned tile lands inside the video rather than inside the
+    /// display when a region or window is the target.
+    func origin(for size: CGSize, in content: CGRect, inset: CGFloat = 24) -> CGPoint? {
+        // Inset shrinks on a small target so the tile is never pushed outside it.
+        let usable = min(inset, max(0, min(content.width - size.width, content.height - size.height) / 2))
+        switch self {
+        case .floating:
+            return nil
+        case .bottomLeft:
+            return CGPoint(x: content.minX + usable, y: content.minY + usable)
+        case .bottomRight:
+            return CGPoint(x: content.maxX - size.width - usable, y: content.minY + usable)
+        case .topLeft:
+            return CGPoint(x: content.minX + usable, y: content.maxY - size.height - usable)
+        case .topRight:
+            return CGPoint(x: content.maxX - size.width - usable, y: content.maxY - size.height - usable)
+        }
+    }
+}
+
+/// What the recorder points at: a whole display, one window on its own, or a
+/// rectangle drawn on a display.
 enum CaptureTargetKind: String, CaseIterable, Identifiable {
     case display = "Display"
     case window = "Window"
+    case region = "Region"
 
     var id: String { rawValue }
 
@@ -43,7 +90,48 @@ enum CaptureTargetKind: String, CaseIterable, Identifiable {
         switch self {
         case .display: return "Everything on one screen"
         case .window: return "One window, even when covered"
+        case .region: return "A rectangle you draw on one screen"
         }
+    }
+}
+
+/// A user-drawn rectangle on one display.
+///
+/// Held in AppKit's global point space (bottom-left origin) because `NSScreen.frame`
+/// and the camera tile's `NSWindow.frame` both live there — keeping the region in the
+/// same space means the compositor needs no conversion to place the tile against it.
+/// `sourceRect(displayAppKitFrame:)` converts to the display-local, top-left space
+/// that `SCStreamConfiguration.sourceRect` expects.
+struct CaptureRegion: Equatable, Sendable {
+    var displayID: CGDirectDisplayID
+    /// Global AppKit points, bottom-left origin.
+    var appKitFrame: CGRect
+
+    /// Below this a drag is a stray click rather than a region worth recording.
+    static let minimumEdge: CGFloat = 32
+
+    var isUsable: Bool {
+        appKitFrame.width >= Self.minimumEdge && appKitFrame.height >= Self.minimumEdge
+    }
+
+    /// The rect ScreenCaptureKit wants: points, relative to the display's top-left
+    /// corner. `displayAppKitFrame` is that same display's `NSScreen.frame`.
+    func sourceRect(displayAppKitFrame: CGRect) -> CGRect {
+        CGRect(
+            x: appKitFrame.minX - displayAppKitFrame.minX,
+            y: displayAppKitFrame.maxY - appKitFrame.maxY,
+            width: appKitFrame.width,
+            height: appKitFrame.height
+        )
+    }
+
+    /// Region size in backing pixels, which is what the encoder is sized against.
+    func pixelSize(scale: CGFloat) -> (width: Int, height: Int) {
+        let s = max(scale, 1)
+        return (
+            max(Int((appKitFrame.width * s).rounded()), 2),
+            max(Int((appKitFrame.height * s).rounded()), 2)
+        )
     }
 }
 
@@ -73,6 +161,7 @@ enum VideoCodecOption: String, CaseIterable, Identifiable, Sendable {
 /// Output resolution for screen capture (source is always scaled from the display).
 enum CaptureQuality: String, CaseIterable, Identifiable, Sendable {
     case native = "Native"
+    case uhd = "2160p"
     case ultra = "1440p"
     case high = "1080p"
     case medium = "720p"
@@ -83,6 +172,7 @@ enum CaptureQuality: String, CaseIterable, Identifiable, Sendable {
     var detail: String {
         switch self {
         case .native: return "Full display pixels"
+        case .uhd: return "Max 3840 on long edge"
         case .ultra: return "Max 2560 on long edge"
         case .high: return "Recommended balance of quality and CPU use"
         case .medium: return "Max 1280 on long edge"
@@ -94,6 +184,7 @@ enum CaptureQuality: String, CaseIterable, Identifiable, Sendable {
     var maxLongEdge: Int? {
         switch self {
         case .native: return nil
+        case .uhd: return 3840
         case .ultra: return 2560
         case .high: return 1920
         case .medium: return 1280
@@ -268,6 +359,14 @@ enum CoordinateSpace {
             width: frame.width,
             height: frame.height
         )
+    }
+}
+
+extension NSScreen {
+    /// The `CGDirectDisplayID` this screen represents, which is how ScreenCaptureKit,
+    /// `NSScreen`, and the saved display preference all refer to the same monitor.
+    var displayID: CGDirectDisplayID? {
+        (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
     }
 }
 

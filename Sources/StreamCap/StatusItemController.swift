@@ -101,25 +101,30 @@ final class StatusItemController {
             statusLabel.title = appState.canStartRecording ? "Ready" : "Setup needed"
         }
 
-        let hotKey = GlobalHotKeyCenter.Action.toggleRecording.displayName
+        // Only append a shortcut the OS actually granted; a hint for a combination
+        // another app owns is worse than no hint.
+        let recordKey = appState.hotKeyLabel(for: .toggleRecording)
+        func recordTitle(_ text: String) -> String {
+            recordKey.map { "\(text)  (\($0))" } ?? text
+        }
         switch appState.recordingState {
         case .recording, .paused:
-            recordItem.title = "Stop Recording  (\(hotKey))"
+            recordItem.title = recordTitle("Stop Recording")
             recordItem.isEnabled = true
         case .countingDown:
-            recordItem.title = "Cancel Countdown  (\(hotKey))"
+            recordItem.title = recordTitle("Cancel Countdown")
             recordItem.isEnabled = true
         case .starting, .stopping:
-            recordItem.title = "Start Recording  (\(hotKey))"
+            recordItem.title = recordTitle("Start Recording")
             recordItem.isEnabled = false
         case .idle, .failed:
-            recordItem.title = "Start Recording  (\(hotKey))"
+            recordItem.title = recordTitle("Start Recording")
             recordItem.isEnabled = appState.canStartRecording
         }
 
-        pauseItem.title = appState.recordingState == .paused
-            ? "Resume  (\(GlobalHotKeyCenter.Action.togglePause.displayName))"
-            : "Pause  (\(GlobalHotKeyCenter.Action.togglePause.displayName))"
+        let pauseText = appState.recordingState == .paused ? "Resume" : "Pause"
+        pauseItem.title = appState.hotKeyLabel(for: .togglePause)
+            .map { "\(pauseText)  (\($0))" } ?? pauseText
         pauseItem.isEnabled = appState.recordingState == .recording || appState.recordingState == .paused
         revealItem.isEnabled = appState.lastOutputURL != nil
     }

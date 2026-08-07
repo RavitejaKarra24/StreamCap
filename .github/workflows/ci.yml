@@ -5,6 +5,17 @@ on:
   pull_request:
 
 jobs:
+  tests:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      # Everything covered here is pure logic — coordinate conversion, zoom planning,
+      # output sizing, the noise suppressor's signal maths, and the post-render
+      # pipeline against a synthetic MP4 — so it needs no camera, microphone, or
+      # screen-recording grant and runs unattended.
+      - name: Run the test suite
+        run: swift test
+
   build-app:
     runs-on: macos-14
     steps:
@@ -35,6 +46,20 @@ jobs:
           work="$(mktemp -d)"
           /usr/bin/ditto -x -k StreamCap.zip "$work"
           /usr/bin/codesign --verify --deep --strict --verbose=2 "$work/StreamCap.app"
+
+          # An arm64-only zip launches fine on the machine that built it and fails on
+          # every Intel Mac, so check the slices on the copy that actually ships.
+          archs="$(/usr/bin/lipo -archs "$work/StreamCap.app/Contents/MacOS/StreamCap")"
+          for required in arm64 x86_64; do
+            case " $archs " in
+              *" $required "*) ;;
+              *)
+                echo "Committed StreamCap.zip is missing the $required slice (has: $archs)." >&2
+                echo "Re-run ./scripts/package-zip.sh and commit the result." >&2
+                exit 1
+                ;;
+            esac
+          done
 
           committed="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$work/StreamCap.app/Contents/Info.plist")"
           source_version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - Sources/StreamCap/Info.plist)"

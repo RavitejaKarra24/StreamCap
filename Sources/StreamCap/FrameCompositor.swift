@@ -8,10 +8,8 @@ import Foundation
 ///
 /// The compositor is owned by `ScreenRecorder` and used only from its serial video queue.
 final class FrameCompositor {
-    private let ciContext = CIContext(options: [
-        .useSoftwareRenderer: false,
-        .cacheIntermediates: false,
-    ])
+    /// Shared with `PostRenderer` — see `RenderContext` for why the pool matters.
+    private let renderContext = RenderContext()
 
     private struct TileAssetKey: Equatable {
         let shape: CameraShape
@@ -26,9 +24,6 @@ final class FrameCompositor {
 
     private var cachedAssetKey: TileAssetKey?
     private var cachedAssets: TileAssets?
-
-    private var pool: CVPixelBufferPool?
-    private var poolSize: (width: Int, height: Int)?
 
     struct TileLayout: Sendable {
         var shape: CameraShape
@@ -48,8 +43,7 @@ final class FrameCompositor {
     func reset() {
         cachedAssetKey = nil
         cachedAssets = nil
-        pool = nil
-        poolSize = nil
+        renderContext.reset()
     }
 
     func composite(
@@ -151,57 +145,7 @@ final class FrameCompositor {
             y: tileRect.minY
         ))
         let composed = ring.composited(over: maskedCamera.composited(over: screenImage))
-
-        guard let output = makeOutputBuffer(width: screenW, height: screenH) else { return screen }
-
-        ciContext.render(
-            composed,
-            to: output,
-            bounds: CGRect(x: 0, y: 0, width: screenW, height: screenH),
-            colorSpace: CGColorSpaceCreateDeviceRGB()
-        )
-        return output
-    }
-
-    /// Allocating a fresh `CVPixelBuffer` for every frame means a multi-megabyte
-    /// IOSurface allocation 24–60 times a second. A pool recycles them instead, which is
-    /// the difference between steady and sawtooth memory use during a long recording.
-    private func makeOutputBuffer(width: Int, height: Int) -> CVPixelBuffer? {
-        if poolSize?.width != width || poolSize?.height != height {
-            pool = nil
-            poolSize = nil
-            var created: CVPixelBufferPool?
-            let attributes: [String: Any] = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
-            ]
-            // Keep a few buffers alive between frames so steady-state recording does no
-            // allocation at all. (This is a floor, not a ceiling — the pool still grows
-            // if the encoder holds on to more than this.)
-            let poolAttributes: [String: Any] = [
-                kCVPixelBufferPoolMinimumBufferCountKey as String: 3
-            ]
-            guard CVPixelBufferPoolCreate(
-                kCFAllocatorDefault,
-                poolAttributes as CFDictionary,
-                attributes as CFDictionary,
-                &created
-            ) == kCVReturnSuccess, let created else {
-                return nil
-            }
-            pool = created
-            poolSize = (width, height)
-        }
-
-        guard let pool else { return nil }
-        var buffer: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer) == kCVReturnSuccess else {
-            return nil
-        }
-        return buffer
+        return renderContext.render(composed, width: screenW, height: screenH) ?? screen
     }
 
     private func tileAssets(shape: CameraShape, size: CGSize) -> TileAssets {
@@ -271,10 +215,5 @@ final class FrameCompositor {
     }
 }
 
-private extension CIImage {
-    func matchedExtentToOriginZero() -> CIImage {
-        let extent = extent
-        if extent.origin == .zero { return self }
-        return transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
-    }
-}
+// `matchedExtentToOriginZero()` now lives on `CIImage` in RenderContext.swift, shared
+// with the post-recording renderer.

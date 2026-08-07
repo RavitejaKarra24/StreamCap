@@ -10,6 +10,9 @@ import VideoToolbox
 enum CaptureTarget: @unchecked Sendable {
     case display(SCDisplay)
     case window(SCWindow)
+    /// A rectangle on `SCDisplay`. `sourceRect` is in points relative to that display's
+    /// top-left corner, which is the space `SCStreamConfiguration.sourceRect` uses.
+    case region(SCDisplay, sourceRect: CGRect)
 }
 
 struct RecorderConfiguration: @unchecked Sendable {
@@ -23,6 +26,7 @@ struct RecorderConfiguration: @unchecked Sendable {
     var systemGain: Float
     var micGain: Float
     var selectedMicID: String?
+    var reducesMicNoise: Bool
     var outputURL: URL
     var compositeCamera: Bool
     var cameraFrameProvider: (() -> CVPixelBuffer?)?
@@ -155,6 +159,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         // changes can unmute it during the recording.
         wantsMic = config.selectedMicID != nil
         micCapture.gain = 1
+        micCapture.reducesNoise = config.reducesMicNoise
 
         // All of this is read by the capture callbacks, so reset it under the same
         // queue they use. A sample handler dispatched before `stopCapture()` returned
@@ -194,6 +199,8 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         let filter: SCContentFilter
         let native: (width: Int, height: Int)
         let scalesToFit: Bool
+        /// Set only for region capture; `nil` leaves the stream on the whole filter.
+        var sourceRect: CGRect?
         switch config.target {
         case .display(let requested):
             guard let display = content.displays.first(where: { $0.displayID == requested.displayID })
@@ -208,6 +215,30 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             native = DisplayEnumerator.nativePixelSize(for: display)
             // The stream size already matches the display aspect, so scaling would only
             // introduce resampling error.
+            scalesToFit = false
+
+        case .region(let requested, let rect):
+            // A region is a display capture with a crop, not its own filter kind, so the
+            // window exclusions matter here exactly as much as they do for a display.
+            guard let display = content.displays.first(where: { $0.displayID == requested.displayID })
+                ?? content.displays.first
+            else {
+                throw ScreenRecorderError.noDisplay
+            }
+            let excludeWindows = content.windows.filter {
+                config.excludeWindowIDs.contains(CGWindowID($0.windowID))
+            }
+            filter = SCContentFilter(display: display, excludingWindows: excludeWindows)
+            // `sourceRect` is in points; the encoder is sized in pixels. `display.frame`
+            // is already Core Graphics space, so it can be passed through unconverted.
+            let scale = DisplayEnumerator.backingScale(containingCoreGraphicsRect: display.frame)
+            native = (
+                max(Int((rect.width * scale).rounded()), 2),
+                max(Int((rect.height * scale).rounded()), 2)
+            )
+            sourceRect = rect
+            // The output is derived from this rect, so its aspect ratio already matches
+            // and letterboxing would only add bars.
             scalesToFit = false
 
         case .window(let requested):
@@ -238,6 +269,14 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         streamConfig.width = width
         streamConfig.height = height
         streamConfig.scalesToFit = scalesToFit
+        if let sourceRect {
+            // Crop to the drawn region. `destinationRect` is deliberately left unset:
+            // its default fills the whole width × height, which is what we want because
+            // both were computed from this rect and share its aspect ratio. Setting it
+            // explicitly would mean mixing points (source) with pixels (output) and
+            // getting a half-size image on any Retina display.
+            streamConfig.sourceRect = sourceRect
+        }
         // A shallow queue limits work backlog and keeps thermals predictable under load.
         streamConfig.queueDepth = 5
         streamConfig.showsCursor = config.showsCursor

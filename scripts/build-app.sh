@@ -84,6 +84,14 @@ if swift build --help 2>/dev/null | /usr/bin/grep -q 'swiftbuild'; then
   build_args=(--build-system swiftbuild "${build_args[@]}")
 fi
 
+# A universal binary runs on Intel Macs as well as Apple silicon, which is the whole
+# point for a download strangers install. It costs roughly twice the build time, so
+# local iteration builds only for this machine and the distributable turns it on.
+if [[ "${STREAMCAP_UNIVERSAL:-0}" == "1" ]]; then
+  build_args+=(--arch arm64 --arch x86_64)
+  echo "→ Building a universal (arm64 + x86_64) binary…"
+fi
+
 echo "→ Building ($CONFIGURATION)…"
 swift build "${build_args[@]}"
 BIN_DIR="$(swift build "${build_args[@]}" --show-bin-path)"

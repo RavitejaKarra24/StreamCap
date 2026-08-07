@@ -34,6 +34,14 @@ let package = Package(
                     "-Xlinker", "Sources/StreamCap/Info.plist",
                 ]),
             ]
-        )
+        ),
+        // Covers the parts that are pure logic and need no camera, microphone, or
+        // screen-recording grant: coordinate conversion, zoom planning, output
+        // sizing, and the noise suppressor's signal maths.
+        .testTarget(
+            name: "StreamCapTests",
+            dependencies: ["StreamCap"],
+            path: "Tests/StreamCapTests"
+        ),
     ]
 )

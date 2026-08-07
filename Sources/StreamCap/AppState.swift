@@ -18,12 +18,17 @@ final class AppState: ObservableObject {
     @Published private(set) var preflightMicError: String?
     @Published private(set) var availableDiskBytes: Int64?
     @Published private(set) var hotKeysActive = false
+    @Published private(set) var hotKeyBindings: [GlobalHotKeyCenter.Action: HotKeyBinding] = [:]
+    /// Only the shortcuts the OS actually granted. A combination another app owns is
+    /// in `hotKeyBindings` but missing here.
+    @Published private(set) var activeHotKeys: [GlobalHotKeyCenter.Action: HotKeyBinding] = [:]
 
     @Published var captureTargetKind: CaptureTargetKind = .display
     @Published var displays: [DisplayChoice] = []
     @Published var selectedDisplayID: CGDirectDisplayID?
     @Published var windows: [WindowChoice] = []
     @Published var selectedWindowID: CGWindowID?
+    @Published var captureRegion: CaptureRegion?
     @Published var cameras: [CameraChoice] = []
     @Published var mics: [MicChoice] = []
     @Published var selectedMicID: String?
@@ -31,6 +36,7 @@ final class AppState: ObservableObject {
     @Published var systemGain: Double = 1.0
     @Published var micGain: Double = 1.0
     @Published var capturesSystemAudio = true
+    @Published var reducesMicNoise = false
     @Published var showsCursor = true
     @Published var fps: Int = 24
     @Published var captureQuality: CaptureQuality = .high
@@ -39,7 +45,39 @@ final class AppState: ObservableObject {
     @Published var hidesWindowWhileRecording = false
     @Published var stopsWhenDiskIsLow = true
 
+    /// Post-recording polish. Off by default: it costs a render pass, and StreamCap's
+    /// defining property is that the file is finished the moment you stop.
+    @Published var polishEnabled = false
+    @Published var polishAutoZoom = true
+    @Published var polishZoomStrength: Double = ZoomPlan.defaultScale
+    @Published var polishClickHighlights = true
+    @Published var polishMotionBlur = true
+    @Published var polishBackground: PolishBackground = .gradientBlue
+    @Published var polishPadding: Double = 0.05
+    @Published var polishShadow = true
+    @Published var polishSpeed: Double = 1
+    /// 0…1 while a render is running, `nil` otherwise.
+    @Published private(set) var renderProgress: Double?
+
+    var polishSettings: PolishSettings {
+        PolishSettings(
+            autoZoom: polishAutoZoom,
+            zoomStrength: polishZoomStrength,
+            clickHighlights: polishClickHighlights,
+            motionBlur: polishMotionBlur,
+            background: polishPadding > 0.001 ? polishBackground : .none,
+            padding: polishPadding,
+            cornerRadius: polishPadding > 0.001 ? 14 : 0,
+            shadow: polishShadow && polishPadding > 0.001,
+            deviceFrame: false,
+            speed: polishSpeed,
+            trimStart: nil,
+            trimEnd: nil
+        )
+    }
+
     @Published var cameraShape: CameraShape = .circle
+    @Published var cameraLayout: CameraLayout = .floating
     @Published var tileSize: Double = 220
     @Published var mirrorCamera = true
 
@@ -47,6 +85,9 @@ final class AppState: ObservableObject {
     let cameraManager = CameraManager()
     let overlay = CameraOverlayController()
     private let countdownOverlay = CountdownOverlayController()
+    private let regionSelection = RegionSelectionController()
+    private let cursorTracker = CursorTracker()
+    private var activeRenderer: PostRenderer?
     private let recorder = ScreenRecorder()
     private let preferences = Preferences()
     private lazy var preflightMicMonitor = PreflightMicMonitor(
@@ -111,6 +152,12 @@ final class AppState: ObservableObject {
         return cameras.first(where: { $0.id == selectedDeviceID })
     }
 
+    /// The display a saved region was drawn on, or `nil` once that monitor is gone.
+    var regionDisplay: DisplayChoice? {
+        guard let captureRegion else { return nil }
+        return displays.first(where: { $0.id == captureRegion.displayID })
+    }
+
     /// Pixel dimensions of whatever is currently targeted.
     var targetPixelSize: (width: Int, height: Int)? {
         switch captureTargetKind {
@@ -118,6 +165,15 @@ final class AppState: ObservableObject {
             return selectedDisplay.map { ($0.width, $0.height) }
         case .window:
             return selectedWindow.map { ($0.width, $0.height) }
+        case .region:
+            // Resolving the display is what makes an orphaned region — one drawn on a
+            // monitor that has since been unplugged — read as "no target" rather than
+            // silently recording the wrong screen.
+            guard let region = captureRegion, regionDisplay != nil else { return nil }
+            let scale = NSScreen.screens
+                .first(where: { $0.displayID == region.displayID })?
+                .backingScaleFactor ?? 2
+            return region.pixelSize(scale: scale)
         }
     }
 
@@ -125,7 +181,29 @@ final class AppState: ObservableObject {
         switch captureTargetKind {
         case .display: return selectedDisplay?.name
         case .window: return selectedWindow?.displayName
+        // A region whose display went away has a summary to show in the card, but it is
+        // not a usable target — returning it here would render as "… ready".
+        case .region: return regionDisplay == nil ? nil : regionSummary
         }
+    }
+
+    /// The recorded area in AppKit points — what a pinned camera tile is placed
+    /// against, and what the compositor measures the tile's offset from.
+    var targetAppKitFrame: CGRect? {
+        switch captureTargetKind {
+        case .display: return selectedDisplay?.appKitFrame
+        case .window: return selectedWindow?.appKitFrame
+        case .region: return regionDisplay == nil ? nil : captureRegion?.appKitFrame
+        }
+    }
+
+    /// Human-readable description of the saved region, or `nil` when none is set.
+    var regionSummary: String? {
+        guard captureRegion != nil else { return nil }
+        guard let display = regionDisplay, let size = targetPixelSize else {
+            return "Region is on a display that is no longer connected"
+        }
+        return "Region \(size.width)×\(size.height) on \(display.name)"
     }
 
     var hasCaptureTarget: Bool {
@@ -250,6 +328,16 @@ final class AppState: ObservableObject {
             }
             .store(in: &cancellables)
 
+        // A pinned tile is measured against the recorded area, so it has to be
+        // re-placed when the layout, the tile size, or the target itself changes.
+        Publishers.CombineLatest4($cameraLayout, $tileSize, $captureTargetKind, $cameraShape)
+            .combineLatest(Publishers.CombineLatest3($selectedDisplayID, $selectedWindowID, $captureRegion))
+            .sink { [weak self] _, _ in
+                guard let self else { return }
+                self.overlay.applyLayout(self.cameraLayout, contentFrame: self.targetAppKitFrame)
+            }
+            .store(in: &cancellables)
+
         $mode
             .sink { [weak self] mode in
                 self?.handleModeChange(mode)
@@ -320,9 +408,20 @@ final class AppState: ObservableObject {
         videoCodec = preferences.decode(.videoCodec, default: videoCodec)
         countdownDuration = preferences.decode(.countdownDuration, default: countdownDuration)
         cameraShape = preferences.decode(.cameraShape, default: cameraShape)
+        cameraLayout = preferences.decode(.cameraLayout, default: cameraLayout)
         fps = preferences.int(.fps, default: fps)
         showsCursor = preferences.bool(.showsCursor, default: showsCursor)
         capturesSystemAudio = preferences.bool(.capturesSystemAudio, default: capturesSystemAudio)
+        reducesMicNoise = preferences.bool(.reducesMicNoise, default: reducesMicNoise)
+        polishEnabled = preferences.bool(.polishEnabled, default: polishEnabled)
+        polishAutoZoom = preferences.bool(.polishAutoZoom, default: polishAutoZoom)
+        polishClickHighlights = preferences.bool(.polishClickHighlights, default: polishClickHighlights)
+        polishMotionBlur = preferences.bool(.polishMotionBlur, default: polishMotionBlur)
+        polishShadow = preferences.bool(.polishShadow, default: polishShadow)
+        polishBackground = preferences.decode(.polishBackground, default: polishBackground)
+        polishZoomStrength = min(max(preferences.double(.polishZoomStrength, default: polishZoomStrength), 1.2), 2.5)
+        polishPadding = min(max(preferences.double(.polishPadding, default: polishPadding), 0), 0.2)
+        polishSpeed = min(max(preferences.double(.polishSpeed, default: polishSpeed), 0.5), 3)
         mirrorCamera = preferences.bool(.mirrorCamera, default: mirrorCamera)
         hidesWindowWhileRecording = preferences.bool(.hidesWindowWhileRecording, default: hidesWindowWhileRecording)
         stopsWhenDiskIsLow = preferences.bool(.stopsWhenDiskIsLow, default: stopsWhenDiskIsLow)
@@ -340,6 +439,24 @@ final class AppState: ObservableObject {
         {
             overlay.restoreOrigin(CGPoint(x: x, y: y))
         }
+        if let displayID = preferences.string(.regionDisplayID).flatMap(UInt32.init),
+           let x = preferences.optionalDouble(.regionX),
+           let y = preferences.optionalDouble(.regionY),
+           let width = preferences.optionalDouble(.regionWidth),
+           let height = preferences.optionalDouble(.regionHeight)
+        {
+            let restored = CaptureRegion(
+                displayID: displayID,
+                appKitFrame: CGRect(x: x, y: y, width: width, height: height)
+            )
+            // A hand-edited or stale domain could hold a degenerate rect; treat anything
+            // too small as "no region" rather than starting a doomed recording.
+            captureRegion = restored.isUsable ? restored : nil
+        }
+        for action in GlobalHotKeyCenter.Action.allCases {
+            let stored = preferences.string(preferenceKey(for: action)).flatMap(HotKeyBinding.init(storageString:))
+            hotKeyBindings[action] = stored ?? action.defaultBinding
+        }
         // `fps` and quality come from a menu, but a hand-edited domain could hold anything.
         if ![24, 30, 60].contains(fps) { fps = 24 }
         isLoadingPreferences = false
@@ -352,9 +469,20 @@ final class AppState: ObservableObject {
         persist($videoCodec) { $0.set($1, for: .videoCodec) }
         persist($countdownDuration) { $0.set($1, for: .countdownDuration) }
         persist($cameraShape) { $0.set($1, for: .cameraShape) }
+        persist($cameraLayout) { $0.set($1, for: .cameraLayout) }
         persist($fps) { $0.set($1, for: .fps) }
         persist($showsCursor) { $0.set($1, for: .showsCursor) }
         persist($capturesSystemAudio) { $0.set($1, for: .capturesSystemAudio) }
+        persist($reducesMicNoise) { $0.set($1, for: .reducesMicNoise) }
+        persist($polishEnabled) { $0.set($1, for: .polishEnabled) }
+        persist($polishAutoZoom) { $0.set($1, for: .polishAutoZoom) }
+        persist($polishClickHighlights) { $0.set($1, for: .polishClickHighlights) }
+        persist($polishMotionBlur) { $0.set($1, for: .polishMotionBlur) }
+        persist($polishShadow) { $0.set($1, for: .polishShadow) }
+        persist($polishBackground) { $0.set($1, for: .polishBackground) }
+        persist($polishZoomStrength) { $0.set($1, for: .polishZoomStrength) }
+        persist($polishPadding) { $0.set($1, for: .polishPadding) }
+        persist($polishSpeed) { $0.set($1, for: .polishSpeed) }
         persist($mirrorCamera) { $0.set($1, for: .mirrorCamera) }
         persist($hidesWindowWhileRecording) { $0.set($1, for: .hidesWindowWhileRecording) }
         persist($stopsWhenDiskIsLow) { $0.set($1, for: .stopsWhenDiskIsLow) }
@@ -476,6 +604,24 @@ final class AppState: ObservableObject {
         preferences.set(id, for: .selectedMicID)
     }
 
+    /// Opens the drag-to-select overlay and keeps whatever comes back. Canceling
+    /// leaves the previous region alone rather than clearing it.
+    func selectCaptureRegion() async {
+        guard !recordingState.isActive else { return }
+        let picked = await regionSelection.selectRegion(initial: captureRegion)
+        activateControlPanel()
+        guard let picked, picked.isUsable else { return }
+        captureRegion = picked
+        captureTargetKind = .region
+        preferences.set(String(picked.displayID), for: .regionDisplayID)
+        preferences.set(Double(picked.appKitFrame.origin.x), for: .regionX)
+        preferences.set(Double(picked.appKitFrame.origin.y), for: .regionY)
+        preferences.set(Double(picked.appKitFrame.width), for: .regionWidth)
+        preferences.set(Double(picked.appKitFrame.height), for: .regionHeight)
+        errorMessage = nil
+        statusMessage = regionSummary
+    }
+
     func chooseCamera(_ id: String?) {
         desiredCameraID = id
         cameraManager.selectedDeviceID = id
@@ -510,6 +656,7 @@ final class AppState: ObservableObject {
             if cameraManager.aspectRatio > 0.1 {
                 overlay.aspectRatio = cameraManager.aspectRatio
             }
+            overlay.applyLayout(cameraLayout, contentFrame: targetAppKitFrame)
             if permissions.cameraGranted {
                 cameraManager.start()
                 overlay.show()
@@ -529,7 +676,7 @@ final class AppState: ObservableObject {
     // MARK: - Global shortcuts
 
     private func installGlobalHotKeys() {
-        let registered = GlobalHotKeyCenter.shared.register { [weak self] action in
+        let registered = GlobalHotKeyCenter.shared.register(bindings: hotKeyBindings) { [weak self] action in
             guard let self else { return }
             switch action {
             case .toggleRecording: self.toggleRecording()
@@ -537,6 +684,49 @@ final class AppState: ObservableObject {
             }
         }
         hotKeysActive = registered
+        activeHotKeys = GlobalHotKeyCenter.shared.activeBindings
+    }
+
+    /// Display text for a shortcut, or `nil` when the OS refused it — so no menu item
+    /// or hint ever advertises a key combination that does nothing.
+    func hotKeyLabel(for action: GlobalHotKeyCenter.Action) -> String? {
+        activeHotKeys[action]?.displayName
+    }
+
+    /// Rebinds one shortcut and re-registers both, because Carbon has no way to
+    /// replace a single hot key without tearing the handler down.
+    func setHotKey(_ binding: HotKeyBinding, for action: GlobalHotKeyCenter.Action) {
+        guard binding.isValid else { return }
+        // Two actions on the same combination would leave one permanently dead.
+        for (other, existing) in hotKeyBindings
+        where other != action && existing.keyCode == binding.keyCode
+            && existing.modifiers == binding.modifiers
+        {
+            errorMessage = "\(binding.displayName) is already used for \(other.title.lowercased())."
+            return
+        }
+        hotKeyBindings[action] = binding
+        preferences.set(binding.storageString, for: preferenceKey(for: action))
+        installGlobalHotKeys()
+        if activeHotKeys[action] == nil {
+            errorMessage = "Another app already owns \(binding.displayName). Pick a different combination."
+        } else {
+            errorMessage = nil
+            statusMessage = "\(action.title) is now \(binding.displayName)."
+        }
+    }
+
+    func resetHotKey(for action: GlobalHotKeyCenter.Action) {
+        hotKeyBindings[action] = action.defaultBinding
+        preferences.set(nil, for: preferenceKey(for: action))
+        installGlobalHotKeys()
+    }
+
+    private func preferenceKey(for action: GlobalHotKeyCenter.Action) -> Preferences.Key {
+        switch action {
+        case .toggleRecording: return .hotKeyToggleRecording
+        case .togglePause: return .hotKeyTogglePause
+        }
     }
 
     // MARK: - Recording control
@@ -558,6 +748,9 @@ final class AppState: ObservableObject {
         switch recordingState {
         case .recording:
             guard let pauseBoundary = recorder.pause() else { return }
+            // The cursor track has to skip paused spans for the same reason the
+            // recorder's timestamps do, or every event after a pause is late.
+            cursorTracker.pause()
             freezeElapsedTime(at: pauseBoundary)
             recordingState = .paused
             telemetry.microphoneLevel = .silent
@@ -567,6 +760,7 @@ final class AppState: ObservableObject {
             statusMessage = "Recording paused."
         case .paused:
             guard let resumeBoundary = recorder.resume() else { return }
+            cursorTracker.resume()
             activeSegmentStartedAt = resumeBoundary
             recordingState = .recording
             microphoneMonitorStartedAt = Date()
@@ -623,10 +817,11 @@ final class AppState: ObservableObject {
         switch captureTargetKind {
         case .display:
             return selectedDisplay?.id
+        case .region:
+            return captureRegion?.displayID ?? selectedDisplay?.id
         case .window:
             guard let frame = selectedWindow?.appKitFrame else { return selectedDisplay?.id }
-            let screen = NSScreen.screens.first { $0.frame.intersects(frame) }
-            return (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            return NSScreen.screens.first { $0.frame.intersects(frame) }?.displayID
         }
     }
 
@@ -669,6 +864,22 @@ final class AppState: ObservableObject {
             }
             target = .display(display.scDisplay)
             contentFrame = display.appKitFrame
+        case .region:
+            guard let region = captureRegion, region.isUsable else {
+                failRecordingStart("Draw a region to record first.")
+                return
+            }
+            guard let display = regionDisplay else {
+                failRecordingStart("The display that region was drawn on is no longer connected. Pick a new region.")
+                return
+            }
+            target = .region(
+                display.scDisplay,
+                sourceRect: region.sourceRect(displayAppKitFrame: display.appKitFrame)
+            )
+            // The compositor positions the camera tile against whatever is being
+            // recorded, so for a region that is the region itself — not the display.
+            contentFrame = region.appKitFrame
         case .window:
             // Re-resolve: the chosen window may have closed while the panel sat open.
             // Pin the intended ID first — `refreshWindows` falls back to the first
@@ -712,6 +923,7 @@ final class AppState: ObservableObject {
             if cameraManager.aspectRatio > 0.1 {
                 overlay.aspectRatio = cameraManager.aspectRatio
             }
+            overlay.applyLayout(cameraLayout, contentFrame: targetAppKitFrame)
             overlay.show()
             // Give the camera a moment to produce a first frame before recording.
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -754,6 +966,7 @@ final class AppState: ObservableObject {
             systemGain: Float(systemGain),
             micGain: Float(micGain),
             selectedMicID: selectedMicID,
+            reducesMicNoise: reducesMicNoise,
             outputURL: url,
             compositeCamera: useComposite,
             cameraFrameProvider: useComposite ? { [cameraManager] in cameraManager.latestFrame() } : nil,
@@ -766,6 +979,10 @@ final class AppState: ObservableObject {
             try await recorder.start(config: config)
             recordingState = .recording
             lastOutputURL = url
+            // Only sample the pointer when something will actually consume the track.
+            if polishEnabled {
+                cursorTracker.start(contentFrame: contentFrame)
+            }
             startTimer()
             hideMainWindowIfRequested()
             let micLabel = recorder.activeMicName.isEmpty ? "mic" : recorder.activeMicName
@@ -822,12 +1039,131 @@ final class AppState: ObservableObject {
         showMainWindowIfHidden()
         restartPreflightMicMonitoring()
         refreshDiskCapacity()
+        // Always finish the track, even when polish is off — the tracker may be
+        // running from a session that started before the toggle changed.
+        let trackURL = url.flatMap { cursorTracker.finish(movieURL: $0) }
+
         if let url {
             lastOutputURL = url
             statusMessage = statusOverride ?? "Saved \(url.lastPathComponent)"
         } else {
             statusMessage = statusOverride ?? "Recording stopped."
         }
+        recordings.refresh(in: outputDirectory)
+
+        // The recording is already safe on disk at this point. Polishing produces a
+        // second file and can fail without costing anything.
+        if polishEnabled, let url, trackURL != nil, statusOverride == nil {
+            await polish(url)
+        }
+    }
+
+    // MARK: - Post-recording polish
+
+    /// Renders a polished copy alongside the original.
+    ///
+    /// Never touches the source file: the recording is the thing that cannot be
+    /// redone, and a render is always repeatable.
+    func polish(_ source: URL) async {
+        let settings = polishSettings
+        guard !settings.isNoOp else { return }
+        guard activeRenderer == nil else { return }
+
+        let destination = source
+            .deletingPathExtension()
+            .appendingPathExtension("polished")
+            .appendingPathExtension("mp4")
+
+        let renderer = PostRenderer()
+        activeRenderer = renderer
+        renderProgress = 0
+        statusMessage = "Polishing \(source.lastPathComponent)…"
+
+        do {
+            try await renderer.render(
+                source: source,
+                destination: destination,
+                track: CursorTrackFile.load(for: source),
+                settings: settings,
+                codec: videoCodec,
+                progress: { value in
+                    Task { @MainActor [weak self] in
+                        self?.renderProgress = value
+                    }
+                }
+            )
+            statusMessage = "Polished \(destination.lastPathComponent)"
+            lastOutputURL = destination
+        } catch PostRenderer.RenderError.cancelled {
+            statusMessage = "Polishing cancelled. The original recording is untouched."
+        } catch {
+            // The original is still on disk and still playable, so this is a warning.
+            errorMessage = "Could not polish the recording: \(error.localizedDescription). The original is unchanged."
+        }
+
+        activeRenderer = nil
+        renderProgress = nil
+        recordings.refresh(in: outputDirectory)
+    }
+
+    func cancelPolishing() {
+        activeRenderer?.cancel()
+    }
+
+    // MARK: - Extra exports
+
+    /// Writes an animated GIF beside the recording. Useful for READMEs and issues,
+    /// where an MP4 shows a play button and a GIF just plays.
+    func exportGIF(from source: URL) async {
+        guard renderProgress == nil else { return }
+        let destination = source.deletingPathExtension().appendingPathExtension("gif")
+        renderProgress = 0
+        statusMessage = "Building GIF…"
+        do {
+            let frames = try await GIFExporter.export(
+                source: source,
+                destination: destination,
+                progress: { value in
+                    Task { @MainActor [weak self] in
+                        self?.renderProgress = value
+                    }
+                }
+            )
+            statusMessage = "Saved \(destination.lastPathComponent) (\(frames) frames)"
+            lastOutputURL = destination
+        } catch {
+            errorMessage = "Could not build the GIF: \(error.localizedDescription)"
+        }
+        renderProgress = nil
+        recordings.refresh(in: outputDirectory)
+    }
+
+    /// Asks for an audio file and lays it under the recording.
+    func addBackgroundMusic(to source: URL) async {
+        guard renderProgress == nil else { return }
+
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.audio, .mp3, .mpeg4Audio, .wav, .aiff]
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a music track to play under this recording."
+        panel.prompt = "Add Music"
+        guard panel.runModal() == .OK, let music = panel.url else { return }
+
+        let destination = source
+            .deletingPathExtension()
+            .appendingPathExtension("music")
+            .appendingPathExtension("mp4")
+
+        renderProgress = 0
+        statusMessage = "Adding music…"
+        do {
+            try await MusicMixer.mix(video: source, music: music, destination: destination)
+            statusMessage = "Saved \(destination.lastPathComponent)"
+            lastOutputURL = destination
+        } catch {
+            errorMessage = "Could not add the music: \(error.localizedDescription)"
+        }
+        renderProgress = nil
         recordings.refresh(in: outputDirectory)
     }
 

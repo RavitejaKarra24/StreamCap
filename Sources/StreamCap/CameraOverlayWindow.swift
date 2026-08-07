@@ -12,6 +12,10 @@ final class CameraOverlayController: ObservableObject {
     @Published var mirror = true
     /// Camera width/height ratio used for Rectangle shape.
     @Published var aspectRatio: CGFloat = 16.0 / 9.0
+    @Published var layout: CameraLayout = .floating
+    /// The recorded area in AppKit points, used to place a pinned tile. `nil` when no
+    /// target is resolved yet, in which case a pinned layout falls back to floating.
+    private var contentFrame: CGRect?
 
     private var panel: CameraTilePanel?
     private weak var cameraManager: CameraManager?
@@ -107,10 +111,29 @@ final class CameraOverlayController: ObservableObject {
         return NSScreen.screens.contains { $0.frame.intersects(frame) }
     }
 
+    /// Sets the layout and the area a pinned tile is measured against. Safe to call
+    /// repeatedly — it is driven from the same sink as shape and size changes.
+    func applyLayout(_ layout: CameraLayout, contentFrame: CGRect?) {
+        self.layout = layout
+        self.contentFrame = contentFrame
+        repositionIfPinned()
+    }
+
+    /// Re-pins the tile after anything that changes its size or its target. A pinned
+    /// tile that kept a stale origin would drift out of the corner as the slider moves.
+    private func repositionIfPinned() {
+        guard let panel, layout.isPinned, let contentFrame,
+              let origin = layout.origin(for: tilePixelSize(), in: contentFrame)
+        else { return }
+        panel.setFrameOrigin(origin)
+    }
+
     private func applyChrome() {
         guard let panel else { return }
         let size = tilePixelSize()
+        panel.isDraggable = !layout.isPinned
         panel.configure(shape: shape, size: size, mirror: mirror)
+        repositionIfPinned()
         // Capture values, never `self`: the panel holds this closure, so capturing the
         // controller would form a retain cycle and read main-actor state off the main queue.
         let shape = shape
@@ -196,6 +219,11 @@ final class CameraTilePanel: NSPanel {
     private var shape: CameraShape = .circle
     private var tileSize: CGSize = CGSize(width: 220, height: 220)
     private var mirror = true
+    /// False while a pinned layout owns the position, so a stray drag cannot knock the
+    /// tile out of the corner the user chose.
+    var isDraggable = true {
+        didSet { isMovableByWindowBackground = isDraggable }
+    }
     var onFrameChanged: ((CGRect) -> Void)?
 
     override var canBecomeKey: Bool { true }
@@ -345,6 +373,7 @@ final class CameraTilePanel: NSPanel {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isDraggable else { return }
         performDrag(with: event)
         onFrameChanged?(frame)
     }

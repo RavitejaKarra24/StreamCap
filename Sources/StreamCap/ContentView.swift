@@ -25,6 +25,7 @@ struct ContentView: View {
                             cameraCard
                         }
                         audioCard
+                        polishCard
                         optionsCard
                         preflightCard
                         recordingsCard
@@ -196,8 +197,17 @@ struct ContentView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .onChange(of: app.captureTargetKind) { _, kind in
-                if kind == .window {
+                switch kind {
+                case .window:
                     Task { await app.refreshWindows() }
+                case .region:
+                    // Switching to Region with nothing drawn yet has no useful state to
+                    // show, so go straight to the picker instead of an empty card.
+                    if app.captureRegion == nil {
+                        Task { await app.selectCaptureRegion() }
+                    }
+                case .display:
+                    break
                 }
             }
             Text(app.captureTargetKind.subtitle)
@@ -213,6 +223,30 @@ struct ContentView: View {
                     ForEach(app.displays) { display in
                         Text("\(display.name) · \(display.width)×\(display.height)")
                             .tag(display.id)
+                    }
+                }
+            case .region:
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Region")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.7))
+                        Spacer()
+                        Button(app.captureRegion == nil ? "Select region…" : "Reselect…") {
+                            Task { await app.selectCaptureRegion() }
+                        }
+                        .buttonStyle(GhostButtonStyle())
+                    }
+                    if let summary = app.regionSummary {
+                        Text(summary)
+                            .font(.system(size: 11))
+                            .foregroundStyle(app.regionDisplay == nil ? .orange : .white.opacity(0.45))
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("No region selected yet. Tap Select region, then drag a rectangle anywhere on screen.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             case .window:
@@ -328,11 +362,33 @@ struct ContentView: View {
                     .tint(.cyan)
             }
 
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Position")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.7))
+                Picker("Position", selection: $app.cameraLayout) {
+                    ForEach(CameraLayout.allCases) { layout in
+                        Label(layout.rawValue, systemImage: layout.symbolName).tag(layout)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.06))
+                )
+            }
+
             Toggle("Mirror camera", isOn: $app.mirrorCamera)
                 .toggleStyle(.switch)
                 .foregroundStyle(.white.opacity(0.85))
 
-            Text("Drag the floating tile to place your PiP. The recording composites a clean shaped tile (no window chrome). Control UI is excluded.")
+            Text(app.cameraLayout.isPinned
+                ? "The tile is pinned to that corner of what you're recording and stays there when you resize it. Choose Floating to drag it yourself."
+                : "Drag the floating tile to place your PiP. The recording composites a clean shaped tile (no window chrome). Control UI is excluded.")
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.45))
                 .fixedSize(horizontal: false, vertical: true)
@@ -346,9 +402,139 @@ struct ContentView: View {
             systemGain: $app.systemGain,
             micGain: $app.micGain,
             capturesSystemAudio: $app.capturesSystemAudio,
+            reducesMicNoise: $app.reducesMicNoise,
             canToggleSystemAudio: !configurationLocked,
+            configurationLocked: configurationLocked,
             isPaused: app.recordingState == .paused
         )
+    }
+
+    private var polishCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                sectionLabel("Cinematic polish")
+                Spacer()
+                Toggle("", isOn: $app.polishEnabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+
+            Text(app.polishEnabled
+                ? "After you stop, StreamCap renders a second file with these effects. Your original recording is never changed."
+                : "Off — recordings are finished the moment you stop, with no render step.")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+                .fixedSize(horizontal: false, vertical: true)
+
+            if app.polishEnabled {
+                Toggle("Auto-zoom on clicks", isOn: $app.polishAutoZoom)
+                    .foregroundStyle(.white.opacity(0.85))
+                if app.polishAutoZoom {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Zoom strength")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.7))
+                            Spacer()
+                            Text(String(format: "%.1f×", app.polishZoomStrength))
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+                        Slider(value: $app.polishZoomStrength, in: 1.2...2.5, step: 0.1)
+                            .tint(.cyan)
+                    }
+                }
+                Toggle("Click highlights", isOn: $app.polishClickHighlights)
+                    .foregroundStyle(.white.opacity(0.85))
+                Toggle("Motion blur", isOn: $app.polishMotionBlur)
+                    .foregroundStyle(.white.opacity(0.85))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Padding")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.7))
+                        Spacer()
+                        Text(app.polishPadding < 0.001 ? "Off" : String(format: "%.0f%%", app.polishPadding * 100))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                    Slider(value: $app.polishPadding, in: 0...0.15, step: 0.01)
+                        .tint(.cyan)
+                }
+
+                if app.polishPadding > 0.001 {
+                    HStack {
+                        Text("Background")
+                            .foregroundStyle(.white.opacity(0.8))
+                        Spacer()
+                        Picker("Background", selection: $app.polishBackground) {
+                            ForEach(PolishBackground.allCases.filter { $0 != .none }) { background in
+                                Text(background.rawValue).tag(background)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 130)
+                    }
+                    Toggle("Drop shadow", isOn: $app.polishShadow)
+                        .foregroundStyle(.white.opacity(0.85))
+                } else {
+                    Text("Add padding to reveal a background, rounded corners, and a shadow.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.4))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack {
+                    Text("Speed")
+                        .foregroundStyle(.white.opacity(0.8))
+                    Spacer()
+                    Picker("Speed", selection: $app.polishSpeed) {
+                        Text("1× (normal)").tag(1.0)
+                        Text("1.25×").tag(1.25)
+                        Text("1.5×").tag(1.5)
+                        Text("2×").tag(2.0)
+                    }
+                    .labelsHidden()
+                    .frame(width: 130)
+                }
+                if abs(app.polishSpeed - 1) > 0.001 {
+                    Text("Speeding up drops the audio track — pitch-corrected stretching is not implemented, and chipmunked narration is worse than none.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Label(
+                    "Tracks your cursor and clicks while recording. Needs no extra permission — StreamCap never reads your keystrokes.",
+                    systemImage: "lock.shield"
+                )
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.4))
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let progress = app.renderProgress {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Polishing…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.8))
+                        Spacer()
+                        Text("\(Int(progress * 100))%")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.5))
+                        Button("Cancel") { app.cancelPolishing() }
+                            .buttonStyle(GhostButtonStyle())
+                    }
+                    ProgressView(value: progress)
+                        .tint(.cyan)
+                }
+            }
+        }
+        .cardStyle()
+        .disabled(configurationLocked)
+        .opacity(configurationLocked ? 0.6 : 1)
     }
 
     private var optionsCard: some View {
@@ -376,11 +562,15 @@ struct ContentView: View {
                 Text(qualityFootnote)
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.4))
-                if app.captureQuality == .native,
-                   let size = app.targetPixelSize,
-                   max(size.width, size.height) > 1_920
+                // Warn on the *output* size rather than the preset name: 2160p is just
+                // as expensive as Native, and Native on a small display is not.
+                if let size = app.targetPixelSize,
+                   max(
+                       app.captureQuality.outputSize(nativeWidth: size.width, nativeHeight: size.height).width,
+                       app.captureQuality.outputSize(nativeWidth: size.width, nativeHeight: size.height).height
+                   ) > 1_920
                 {
-                    Label("Native resolution uses substantially more CPU and power.", systemImage: "bolt.trianglebadge.exclamationmark")
+                    Label("Recording above 1080p uses substantially more CPU and power.", systemImage: "bolt.trianglebadge.exclamationmark")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.orange)
                 }
@@ -426,6 +616,25 @@ struct ContentView: View {
                 .labelsHidden()
                 .frame(width: 130)
             }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Global shortcuts")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.7))
+                ForEach(GlobalHotKeyCenter.Action.allCases) { action in
+                    HotKeyRow(
+                        title: action.title,
+                        binding: app.hotKeyBindings[action] ?? action.defaultBinding,
+                        isActive: app.activeHotKeys[action] != nil,
+                        onRecord: { app.setHotKey($0, for: action) },
+                        onReset: { app.resetHotKey(for: action) }
+                    )
+                }
+                Text("These work from any app and need no extra permission. A greyed shortcut is already owned by something else.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.4))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Toggle("Show cursor", isOn: $app.showsCursor)
                 .foregroundStyle(.white.opacity(0.85))
             Toggle("Hide this window while recording", isOn: $app.hidesWindowWhileRecording)
@@ -463,7 +672,9 @@ struct ContentView: View {
             library: app.recordings,
             directory: app.outputDirectory,
             onError: { app.errorMessage = $0 },
-            onDeleted: { app.forgetOutput($0) }
+            onDeleted: { app.forgetOutput($0) },
+            onExportGIF: { url in Task { await app.exportGIF(from: url) } },
+            onAddMusic: { url in Task { await app.addBackgroundMusic(to: url) } }
         )
     }
 
@@ -483,8 +694,8 @@ struct ContentView: View {
             }
 
             PreflightRow(
-                icon: app.captureTargetKind == .window ? "macwindow" : "display",
-                title: app.captureTargetKind == .window ? "Window" : "Screen",
+                icon: targetIcon,
+                title: targetTitle,
                 detail: screenPreflightDetail,
                 state: screenPreflightState
             )
@@ -621,9 +832,11 @@ struct ContentView: View {
     }
 
     private var idleFooterText: String {
-        guard app.hotKeysActive else { return "Recordings save to ~/Movies/StreamCap" }
-        let start = GlobalHotKeyCenter.Action.toggleRecording.displayName
-        let pause = GlobalHotKeyCenter.Action.togglePause.displayName
+        let fallback = "Recordings save to ~/Movies/StreamCap"
+        guard let start = app.hotKeyLabel(for: .toggleRecording) else { return fallback }
+        guard let pause = app.hotKeyLabel(for: .togglePause) else {
+            return "\(start) start/stop — works from any app"
+        }
         return "\(start) start/stop · \(pause) pause — works from any app"
     }
 
@@ -651,10 +864,33 @@ struct ContentView: View {
         return app.hasCaptureTarget ? .ready : .error
     }
 
+    private var targetIcon: String {
+        switch app.captureTargetKind {
+        case .display: return "display"
+        case .window: return "macwindow"
+        case .region: return "rectangle.dashed"
+        }
+    }
+
+    private var targetTitle: String {
+        switch app.captureTargetKind {
+        case .display: return "Screen"
+        case .window: return "Window"
+        case .region: return "Region"
+        }
+    }
+
     private var screenPreflightDetail: String {
         guard app.permissions.screenGranted else { return "Screen recording permission required" }
         if let name = app.targetName { return "\(name) ready" }
-        return app.captureTargetKind == .window ? "No window selected" : "No display available"
+        switch app.captureTargetKind {
+        case .display: return "No display available"
+        case .window: return "No window selected"
+        case .region:
+            return app.captureRegion == nil
+                ? "No region selected"
+                : "That region's display is no longer connected"
+        }
     }
 
     private var cameraPreflightState: PreflightIndicator {
@@ -787,7 +1023,12 @@ struct ContentView: View {
             return app.captureQuality.detail
         }
         let out = app.captureQuality.outputSize(nativeWidth: size.width, nativeHeight: size.height)
-        let sourceLabel = app.captureTargetKind == .window ? "Source window" : "Source display"
+        let sourceLabel: String
+        switch app.captureTargetKind {
+        case .display: sourceLabel = "Source display"
+        case .window: sourceLabel = "Source window"
+        case .region: sourceLabel = "Source region"
+        }
         return "\(sourceLabel) \(size.width)×\(size.height) → record \(out.width)×\(out.height). \(app.captureQuality.detail)."
     }
 }
@@ -797,6 +1038,8 @@ private struct RecordingsCard: View {
     let directory: URL
     let onError: (String) -> Void
     let onDeleted: (URL) -> Void
+    let onExportGIF: (URL) -> Void
+    let onAddMusic: (URL) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -823,6 +1066,8 @@ private struct RecordingsCard: View {
                         entry: entry,
                         onOpen: { library.open(entry) },
                         onReveal: { library.reveal(entry) },
+                        onExportGIF: { onExportGIF(entry.url) },
+                        onAddMusic: { onAddMusic(entry.url) },
                         onDelete: {
                             do {
                                 try library.moveToTrash(entry)
@@ -843,9 +1088,17 @@ private struct RecordingRow: View {
     let entry: RecordingEntry
     let onOpen: () -> Void
     let onReveal: () -> Void
+    let onExportGIF: () -> Void
+    let onAddMusic: () -> Void
     let onDelete: () -> Void
 
     @State private var isHovering = false
+
+    /// Exports only make sense for a video. The folder also holds GIFs and the cursor
+    /// sidecars, and offering "make a GIF of this GIF" would be nonsense.
+    private var isVideo: Bool {
+        ["mp4", "mov", "m4v"].contains(entry.url.pathExtension.lowercased())
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -868,6 +1121,18 @@ private struct RecordingRow: View {
                     .buttonStyle(GhostButtonStyle())
                 Button("Reveal", action: onReveal)
                     .buttonStyle(GhostButtonStyle())
+                if isVideo {
+                    Menu {
+                        Button("Export as GIF…", action: onExportGIF)
+                        Button("Add background music…", action: onAddMusic)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(width: 22)
+                    .help("More export options")
+                }
                 Button {
                     onDelete()
                 } label: {
@@ -1036,12 +1301,86 @@ private struct PreflightRow: View {
     }
 }
 
+/// One rebindable shortcut: click to arm, then press a combination.
+private struct HotKeyRow: View {
+    let title: String
+    let binding: HotKeyBinding
+    let isActive: Bool
+    let onRecord: (HotKeyBinding) -> Void
+    let onReset: () -> Void
+
+    @State private var isRecording = false
+    @State private var monitor: Any?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.8))
+            Spacer()
+            if !isActive, !isRecording {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .help("Another app already owns this combination.")
+            }
+            Button(isRecording ? "Press keys…" : binding.displayName) {
+                if isRecording { stopRecording() } else { startRecording() }
+            }
+            .buttonStyle(GhostButtonStyle())
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .opacity(isActive || isRecording ? 1 : 0.5)
+            Button {
+                stopRecording()
+                onReset()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 10))
+            }
+            .buttonStyle(GhostButtonStyle())
+            .help("Reset to the default shortcut")
+        }
+        // A view torn down mid-capture would leave the monitor swallowing every
+        // keystroke in the app.
+        .onDisappear { stopRecording() }
+    }
+
+    private func startRecording() {
+        guard monitor == nil else { return }
+        isRecording = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+            // Escape backs out without changing anything.
+            if event.keyCode == 53 {
+                stopRecording()
+                return nil
+            }
+            if let candidate = HotKeyBinding.from(event: event) {
+                stopRecording()
+                onRecord(candidate)
+            }
+            // Swallow everything while armed, so a rejected combination (no ⌘ or ⌃)
+            // does not also type into whatever is behind this panel.
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        isRecording = false
+    }
+}
+
 private struct RecordingAudioCard: View {
     @ObservedObject var telemetry: RecordingTelemetry
     @Binding var systemGain: Double
     @Binding var micGain: Double
     @Binding var capturesSystemAudio: Bool
+    @Binding var reducesMicNoise: Bool
     let canToggleSystemAudio: Bool
+    let configurationLocked: Bool
     let isPaused: Bool
 
     var body: some View {
@@ -1074,6 +1413,19 @@ private struct RecordingAudioCard: View {
                 canToggleEnabled: true,
                 isPaused: isPaused
             )
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Reduce background noise", isOn: $reducesMicNoise)
+                    .foregroundStyle(.white.opacity(0.85))
+                    // Changing this mid-recording would make the suppressor relearn the
+                    // room and audibly duck the first fifth of a second.
+                    .disabled(configurationLocked)
+                Text("Removes steady noise like fans, hiss, and room tone from your voice. Keyboard clicks share their sound with speech and are not removed.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.4))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .opacity(configurationLocked ? 0.6 : 1)
 
             if telemetry.mixedAudioIsClipping {
                 Label("Combined audio is clipping. Lower one or both gains.", systemImage: "waveform.badge.exclamationmark")

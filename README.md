@@ -1,6 +1,6 @@
 # StreamCap
 
-StreamCap records your Mac screen — or a single window — with your voice, your computer's sound, and, if you want one, a movable camera tile in the corner, the way streamers and tutorial makers do it. Recordings save as MP4 files you can upload anywhere. Start and stop from anywhere with ⌃⌘R, and watch the timer in your menu bar.
+StreamCap records your Mac screen — or a single window, or just a rectangle you draw — with your voice, your computer's sound, and, if you want one, a movable camera tile in the corner, the way streamers and tutorial makers do it. Recordings save as MP4 files you can upload anywhere. Start and stop from anywhere with ⌃⌘R, and watch the timer in your menu bar.
 
 - **Just want to use it?** Read [Install and use](#install-and-use).
 - **Want to read or change the code?** Read [For developers](#for-developers).
@@ -51,7 +51,11 @@ If you approve a permission while StreamCap is open, quit and reopen it so the c
 
 1. Open **StreamCap**. Its window appears with the app icon in your Dock, and a record button appears in your menu bar.
 2. Under **Mode**, pick **Screen** (screen and audio only) or **Stream + Cam** (adds the camera tile).
-3. Under **Capture source**, choose **Display** or **Window**, then pick which one. Window mode records a single window and nothing else — anything sitting on top of it stays out of the video. Then choose your **Microphone** and, in Stream + Cam, your **Camera**.
+3. Under **Capture source**, choose **Display**, **Window**, or **Region**, then pick which one.
+   - **Window** records a single window and nothing else — anything sitting on top of it stays out of the video.
+   - **Region** records a rectangle you draw. Click **Select region**, drag across any screen, and let go. Press **Esc** to back out without changing anything. Your region is remembered until you draw a new one.
+
+   Then choose your **Microphone** and, in Stream + Cam, your **Camera**.
 4. Check the **Preflight** section: speak normally and confirm the meter moves. This catches a muted or wrong microphone before you record instead of after.
 5. Set your **system** and **mic** levels in the audio mix. Set either to 0 to mute it. You can change these while recording.
 6. In **Stream + Cam**, drag the floating camera tile wherever you want it on screen. Only the clean tile is recorded — no window edges, and none of StreamCap's own controls appear in the video.
@@ -63,11 +67,34 @@ If you approve a permission while StreamCap is open, quit and reopen it so the c
 
 Once you start recording you are usually looking at something other than StreamCap, so you never have to come back to it:
 
-- **⌃⌘R** starts and stops recording, and **⌃⌘P** pauses and resumes it. These work no matter which app is in front. (They need no extra permission — if another app has already claimed one of them, the hint at the bottom of the StreamCap window disappears.)
+- **⌃⌘R** starts and stops recording, and **⌃⌘P** pauses and resumes it. These work no matter which app is in front, and need no extra permission. To change them, click the shortcut under **Global shortcuts** in Options and press the combination you want (it needs ⌘ or ⌃ in it). A shortcut another app already owns is shown greyed out with a warning.
 - **The menu bar item** shows a running timer while you record, and has Start/Stop, Pause, and Reveal in its menu.
 - **Hide this window while recording** in Options gets the control panel out of the way automatically, and brings it back when you stop.
 
 Quitting mid-recording finishes and saves the file first rather than throwing it away.
+
+## Making it look edited
+
+Turn on **Cinematic polish** and StreamCap renders a *second* file after you stop, with:
+
+- **Auto-zoom on clicks** — the zoom eases in just before each click and back out afterwards. Nearby clicks merge into one movement instead of pumping in and out.
+- **Click highlights** — a ripple where you clicked.
+- **Motion blur** — softens fast movement.
+- **Padding, background, rounded corners, and a drop shadow** — turn Padding up to reveal them.
+- **Speed** — 1×, 1.25×, 1.5×, or 2×.
+
+Your original recording is never touched. The polished copy is saved next to it as `..._polished.mp4`, so if you don't like the result you can change the settings and render again, or just delete it.
+
+This is off by default on purpose: with it off, your file is finished the instant you stop, and StreamCap does no extra work at all.
+
+To do this, StreamCap notes where your pointer went and when you clicked, and saves that next to the recording as a small `.json` file. **It needs no extra permission and never reads your keystrokes** — macOS lets any app see mouse movement, while reading the keyboard requires an Accessibility grant StreamCap does not ask for and does not want.
+
+## Other things you can do with a recording
+
+Hover a recording in the list and click **⋯**:
+
+- **Export as GIF** — small and short by design, for pasting into a README, an issue, or a chat where an MP4 would just show a play button.
+- **Add background music** — pick an audio file and StreamCap lays it under your narration, looped to fit and faded out at the end.
 
 ## Settings are remembered
 
@@ -111,6 +138,7 @@ StreamCap does everything on your Mac. Nothing about your screen, camera, microp
 - **The audio sounds distorted.** StreamCap warns you when the combined audio is clipping. Lower the system level, the mic level, or both.
 - **Recording is heavy on the fan and battery.** Native resolution and 60 fps both cost a lot. The default 1080p at 24 fps is much lighter.
 - **⌃⌘R does nothing.** Another app has claimed that shortcut. Use the menu bar item or the app window instead — the hint at the bottom of the StreamCap window is only shown when the shortcuts registered successfully.
+- **My region says its display is no longer connected.** The rectangle was drawn on a monitor that has since been unplugged. Click **Reselect** and draw a new one.
 - **The window I want isn't in the Window list.** It has to be open and on screen. Open it, then click **Refresh** next to the list. Very small windows are filtered out.
 - **My file won't open in an older app or on another device.** Set **Video codec** to H.264 and record again. HEVC files are smaller but pickier about players.
 - **I closed the StreamCap window and it's gone.** It's still running — click the record icon in your menu bar and choose **Show StreamCap**, or click the Dock icon.
@@ -147,6 +175,9 @@ open .build/release/StreamCap.app
 
 # Plain SwiftPM build
 swift build
+
+# Run the tests — no camera, microphone, or screen-recording grant needed
+swift test
 ```
 
 ## Distribution model
@@ -183,6 +214,16 @@ Sources/StreamCap/
   CameraManager.swift           AVCaptureSession and latest frame
   CameraOverlayWindow.swift     Draggable camera preview
   CountdownOverlayWindow.swift  Pre-recording countdown HUD
+  RegionSelectionWindow.swift   Drag-to-select overlay for region capture
+  NoiseSuppressor.swift         Spectral-subtraction microphone noise reduction
+  CursorTrack.swift             Pointer and click sidecar recorded alongside the MP4
+  ZoomPlan.swift                Turns clicks into an auto-zoom timeline (pure)
+  PolishSettings.swift          What the post-recording pass should do
+  PostRenderer.swift            AVAssetReader → CoreImage → AVAssetWriter polish pass
+  RenderContext.swift           Shared CIContext and pixel buffer pool
+  GIFExporter.swift             Animated GIF export
+  MusicMixer.swift              Background music via AVMutableComposition
+Tests/StreamCapTests/           Coordinate, zoom, audio, and render tests
   StatusItemController.swift    Menu bar item with live timer and controls
   GlobalHotKeys.swift           Carbon hot keys for start/stop and pause
   RecordingLibrary.swift        Recent recordings listing and file actions
@@ -205,12 +246,14 @@ StreamCap.zip                   The committed download (regenerate, never hand-e
 
 ## Architecture
 
-Capture runs through ScreenCaptureKit into an `AVAssetWriter` MP4 pipeline, H.264 or HEVC. The filter is either `SCContentFilter(display:excludingWindows:)` or `SCContentFilter(desktopIndependentWindow:)` depending on the chosen target. System audio arrives on the ScreenCaptureKit stream; microphone audio is captured separately at 48 kHz and mixed through a ring buffer, which is what allows independent live gain on each source. In Stream + Cam mode, camera frames are composited into the screen frames in software rather than recorded as a separate track, so the tile is baked into a single flat MP4. Pause and resume adjust presentation timestamps so the output has no timeline gaps, and StreamCap's own control windows are excluded from the capture.
+Capture runs through ScreenCaptureKit into an `AVAssetWriter` MP4 pipeline, H.264 or HEVC. The filter is either `SCContentFilter(display:excludingWindows:)` or `SCContentFilter(desktopIndependentWindow:)` depending on the chosen target. Region capture is the display filter plus `SCStreamConfiguration.sourceRect`, not a filter kind of its own, so the same window exclusions apply. System audio arrives on the ScreenCaptureKit stream; microphone audio is captured separately at 48 kHz and mixed through a ring buffer, which is what allows independent live gain on each source. In Stream + Cam mode, camera frames are composited into the screen frames in software rather than recorded as a separate track, so the tile is baked into a single flat MP4. Pause and resume adjust presentation timestamps so the output has no timeline gaps, and StreamCap's own control windows are excluded from the capture.
 
 Three details in that pipeline are load-bearing and easy to undo by accident:
 
-- **Two coordinate spaces.** ScreenCaptureKit reports frames in Core Graphics' space (origin at the top-left of the *primary* display, y downward). `NSWindow.frame` and `CIImage` use AppKit's (origin bottom-left, y upward). The compositor works in AppKit space and takes the captured content's frame in that space, so `CoordinateSpace.appKitFrame(fromCoreGraphics:)` — not `SCDisplay.frame` — is what places the camera tile. Using the CG rect directly happens to work on a single-display Mac and silently misplaces the tile everywhere else.
+- **Two coordinate spaces.** ScreenCaptureKit reports frames in Core Graphics' space (origin at the top-left of the *primary* display, y downward). `NSWindow.frame` and `CIImage` use AppKit's (origin bottom-left, y upward). The compositor works in AppKit space and takes the captured content's frame in that space, so `CoordinateSpace.appKitFrame(fromCoreGraphics:)` — not `SCDisplay.frame` — is what places the camera tile. Using the CG rect directly happens to work on a single-display Mac and silently misplaces the tile everywhere else. `CaptureRegion` is the same trap in a second place: it stores the drawn rect in AppKit space so the compositor can use it unconverted, and `sourceRect(displayAppKitFrame:)` flips it into the display-local, top-left space `SCStreamConfiguration.sourceRect` wants. Handing the stored rect straight to ScreenCaptureKit crops the wrong area on every display but the primary.
 - **`NSWindow.windowNumber` does not always fit in a `CGWindowID`.** It is a signed `Int`, and AppKit uses out-of-range sentinels for windows the window server never assigned: `NSStatusBarWindow` reports `4294967296`, exactly one past `UInt32.max`. Building the exclusion set with a plain `CGWindowID(_:)` conversion traps at runtime and takes the whole app down mid-recording. Use `CGWindowID(exactly:)` and skip what does not convert.
+- **Effects that need lookahead cannot be produced live.** A zoom has to start easing in *before* the click that motivates it, which is impossible while capturing. That is the entire reason `CursorTrack` and `PostRenderer` exist: the track records what happened, and the render pass applies effects afterwards, when the whole timeline is known. Anything of that shape belongs in `PostRenderer`, not in `FrameCompositor`.
+- **The cursor track has to skip paused spans**, exactly like the recorder's presentation timestamps do. `CursorTracker` keeps its own active-time clock for this. Timestamping against wall-clock time instead makes every event after a pause land late, and the error grows with each pause.
 - **The audio track must never end up empty.** `AVAssetWriter` fails `finishWriting` if an input received zero samples, which loses the entire recording. When system audio is off, a 10 ms timer writes mic audio (or silence) on a synthetic clock; when system audio is on but its callback never fires, a watchdog switches to that same clock after two seconds rather than producing a silent file.
 
 CI (`.github/workflows/ci.yml`) validates the assembled `.app` rather than only compiling the Swift executable, packages a zip from source, and checks that the committed zip is signed, valid, and version-matched.
@@ -222,4 +265,10 @@ CI (`.github/workflows/ci.yml`) validates the assembled `.app` rather than only 
 - Ad-hoc signatures change between builds, so users may be re-prompted for TCC permissions after an update. This is the strongest practical argument for buying a Developer ID.
 - 1080p at 24 fps is the default profile; native resolution and 60 fps are available but substantially more expensive in CPU and power.
 - Window capture fixes the output size when recording starts. Resizing the window mid-recording letterboxes it rather than re-encoding at a new size, and the camera tile is positioned against the window's frame as it was at that moment.
-- The global shortcuts are fixed at ⌃⌘R and ⌃⌘P. If another app already owns one, StreamCap does not get it and does not offer a rebinding UI.
+- The global shortcuts default to ⌃⌘R and ⌃⌘P and can be rebound in Options. If another app already owns a combination, StreamCap does not get it and says so rather than silently failing.
+- Cinematic polish renders a second file rather than editing in place, and there is **no timeline editor** — no scrubber, no trim handles, no per-clip cuts, no undo, no project format. `PostRenderer` implements trimming and speed; only speed is reachable from the UI, because trimming needs a range picker that does not exist yet.
+- **Speeding up drops the audio track.** Pitch-corrected time stretching is not implemented, and chipmunked narration is worse than none.
+- Auto-zoom follows *clicks*, not attention. A recording where nobody clicks gets no zooms.
+- Cursor smoothing and cursor resizing are not implemented. Both need `showsCursor = false` plus drawn cursor sprites, which means bundling artwork and accepting that the wrong cursor will sometimes be drawn.
+- Noise reduction removes steady broadband noise (fans, hiss, room tone). It does not remove keyboard clicks, which share their spectrum with speech.
+- No device frames. The background, padding, rounding, and shadow are implemented; wrapping the result in a MacBook bezel is not.

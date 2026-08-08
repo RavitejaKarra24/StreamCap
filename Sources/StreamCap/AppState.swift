@@ -280,26 +280,35 @@ final class AppState: ObservableObject {
         // `[weak self]` belongs on the *outer* closure. Putting it only on the inner
         // `Task` still captures `self` strongly to form the weak reference, closing a
         // cycle through the recorder's stored callbacks.
+        //
+        // The outer closure then unwraps before spawning the `Task`, so the task
+        // captures an immutable `self` instead of the mutable weak binding. Several of
+        // these callbacks are `@Sendable`, and reading a mutable capture from inside a
+        // task is rejected by the toolchain CI builds on. The strong reference only
+        // lives for the duration of one task, so the cycle stays broken.
         recorder.onError = { [weak self] error in
+            guard let self else { return }
             Task { @MainActor in
-                self?.handleRecorderError(error)
+                self.handleRecorderError(error)
             }
         }
         recorder.onAudioLevel = { [weak self] source, sample in
+            guard let self else { return }
             Task { @MainActor in
-                self?.receiveAudioLevel(source, sample: sample)
+                self.receiveAudioLevel(source, sample: sample)
             }
         }
         recorder.onMixedAudioClipping = { [weak self] in
+            guard let self else { return }
             Task { @MainActor in
-                guard let self else { return }
                 self.mixedAudioClippingUntil = Date().addingTimeInterval(2)
                 self.telemetry.mixedAudioIsClipping = true
             }
         }
         recorder.onWriterFailure = { [weak self] message in
+            guard let self else { return }
             Task { @MainActor in
-                guard let self, self.recordingState.isCapturing else { return }
+                guard self.recordingState.isCapturing else { return }
                 self.errorMessage = "Recording stopped: \(message)"
                 await self.stopRecording(statusOverride: "Recording stopped — the file could not be written.")
             }

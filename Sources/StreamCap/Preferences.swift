@@ -14,6 +14,7 @@ struct Preferences {
         case showsCursor
         case capturesSystemAudio
         case reducesMicNoise
+        case cancelsEcho
         case systemGain
         case micGain
         case cameraShape

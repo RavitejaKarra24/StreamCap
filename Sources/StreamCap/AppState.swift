@@ -37,6 +37,9 @@ final class AppState: ObservableObject {
     @Published var micGain: Double = 1.0
     @Published var capturesSystemAudio = true
     @Published var reducesMicNoise = false
+    /// On by default: without it, anything playing through the speakers is picked up
+    /// again by the microphone and lands in the recording a second time, as an echo.
+    @Published var cancelsEcho = true
     @Published var showsCursor = true
     @Published var fps: Int = 24
     @Published var captureQuality: CaptureQuality = .high
@@ -422,6 +425,7 @@ final class AppState: ObservableObject {
         showsCursor = preferences.bool(.showsCursor, default: showsCursor)
         capturesSystemAudio = preferences.bool(.capturesSystemAudio, default: capturesSystemAudio)
         reducesMicNoise = preferences.bool(.reducesMicNoise, default: reducesMicNoise)
+        cancelsEcho = preferences.bool(.cancelsEcho, default: cancelsEcho)
         polishEnabled = preferences.bool(.polishEnabled, default: polishEnabled)
         polishAutoZoom = preferences.bool(.polishAutoZoom, default: polishAutoZoom)
         polishClickHighlights = preferences.bool(.polishClickHighlights, default: polishClickHighlights)
@@ -483,6 +487,7 @@ final class AppState: ObservableObject {
         persist($showsCursor) { $0.set($1, for: .showsCursor) }
         persist($capturesSystemAudio) { $0.set($1, for: .capturesSystemAudio) }
         persist($reducesMicNoise) { $0.set($1, for: .reducesMicNoise) }
+        persist($cancelsEcho) { $0.set($1, for: .cancelsEcho) }
         persist($polishEnabled) { $0.set($1, for: .polishEnabled) }
         persist($polishAutoZoom) { $0.set($1, for: .polishAutoZoom) }
         persist($polishClickHighlights) { $0.set($1, for: .polishClickHighlights) }
@@ -976,6 +981,7 @@ final class AppState: ObservableObject {
             micGain: Float(micGain),
             selectedMicID: selectedMicID,
             reducesMicNoise: reducesMicNoise,
+            cancelsEcho: cancelsEcho,
             outputURL: url,
             compositeCamera: useComposite,
             cameraFrameProvider: useComposite ? { [cameraManager] in cameraManager.latestFrame() } : nil,

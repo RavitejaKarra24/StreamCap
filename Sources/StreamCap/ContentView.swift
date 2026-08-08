@@ -403,6 +403,7 @@ struct ContentView: View {
             micGain: $app.micGain,
             capturesSystemAudio: $app.capturesSystemAudio,
             reducesMicNoise: $app.reducesMicNoise,
+            cancelsEcho: $app.cancelsEcho,
             canToggleSystemAudio: !configurationLocked,
             configurationLocked: configurationLocked,
             isPaused: app.recordingState == .paused
@@ -1379,6 +1380,7 @@ private struct RecordingAudioCard: View {
     @Binding var micGain: Double
     @Binding var capturesSystemAudio: Bool
     @Binding var reducesMicNoise: Bool
+    @Binding var cancelsEcho: Bool
     let canToggleSystemAudio: Bool
     let configurationLocked: Bool
     let isPaused: Bool
@@ -1421,6 +1423,19 @@ private struct RecordingAudioCard: View {
                     // room and audibly duck the first fifth of a second.
                     .disabled(configurationLocked)
                 Text("Removes steady noise like fans, hiss, and room tone from your voice. Keyboard clicks share their sound with speech and are not removed.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.4))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .opacity(configurationLocked ? 0.6 : 1)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Cancel speaker echo", isOn: $cancelsEcho)
+                    .foregroundStyle(.white.opacity(0.85))
+                    // The canceller has to learn the room's echo path, and it needs the
+                    // system-audio tap opened at start; neither can be arranged midway.
+                    .disabled(configurationLocked)
+                Text("Keeps what your speakers are playing from being recorded a second time through the microphone. Turn it off if you always wear headphones.")
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.4))
                     .fixedSize(horizontal: false, vertical: true)

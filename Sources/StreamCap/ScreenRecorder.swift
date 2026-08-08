@@ -27,6 +27,7 @@ struct RecorderConfiguration: @unchecked Sendable {
     var micGain: Float
     var selectedMicID: String?
     var reducesMicNoise: Bool
+    var cancelsEcho: Bool
     var outputURL: URL
     var compositeCamera: Bool
     var cameraFrameProvider: (() -> CVPixelBuffer?)?
@@ -82,6 +83,9 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
 
     private let micRing = PCMRingBuffer(capacity: 48_000 * 4)
     private lazy var micCapture = MicCapture(ring: micRing)
+    /// Confined to `audioQueue`: both the system-audio callback that feeds it a
+    /// reference and the two paths that pull microphone frames run there.
+    private let echoCanceller = EchoCanceller()
     private let compositor = FrameCompositor()
 
     private var sessionStarted = false
@@ -96,6 +100,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     private var systemGain: Float = 1
     private var micGain: Float = 1
     private var capturesSystemAudio = true
+    private var cancelsEcho = false
     private var wantsMic = true
 
     /// Timer handles are touched from `start`/`stopInternal` (a Task thread) and from
@@ -149,6 +154,17 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         let presentationTime: CMTime
         let generation: UInt64
         let micGain: Float
+        let cancelsEcho: Bool
+    }
+
+    /// What the system-audio callback is allowed to do with a buffer, read in one hop
+    /// onto `syncQueue`. The three answers are independent: the tap can be running
+    /// purely to feed the echo canceller, and it can be feeding it while a different
+    /// clock owns the writer.
+    private struct AudioRoute {
+        let mixesSystemAudio: Bool
+        let cancelsEcho: Bool
+        let usesSyntheticClock: Bool
     }
 
     func start(config: RecorderConfiguration) async throws {
@@ -161,6 +177,10 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         micCapture.gain = 1
         micCapture.reducesNoise = config.reducesMicNoise
 
+        // With no microphone there is no echo to cancel, and the reference tap below
+        // would be captured for nothing.
+        let wantsEchoCancellation = config.cancelsEcho && wantsMic && echoCanceller != nil
+
         // All of this is read by the capture callbacks, so reset it under the same
         // queue they use. A sample handler dispatched before `stopCapture()` returned
         // can still be in flight here.
@@ -168,6 +188,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             self.systemGain = max(0, config.systemGain)
             self.micGain = max(0, config.micGain)
             self.capturesSystemAudio = config.capturesSystemAudio
+            self.cancelsEcho = wantsEchoCancellation
             self.sessionStarted = false
             self.didReportWriterFailure = false
             self.firstSampleTime = nil
@@ -190,9 +211,10 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         stopMicOnlyTimer()
         stopAudioStallWatchdog()
         micRing.reset()
-        // The compositor documents itself as video-queue-only; honour that rather than
-        // relying on `stopCapture()` having drained every handler.
+        // Both of these document themselves as single-queue state; honour that rather
+        // than relying on `stopCapture()` having drained every handler.
         videoQueue.sync { compositor.reset() }
+        audioQueue.sync { echoCanceller?.reset() }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
 
@@ -283,7 +305,12 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         streamConfig.colorSpaceName = CGColorSpace.sRGB
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(config.fps, 15)))
-        streamConfig.capturesAudio = config.capturesSystemAudio
+        // Echo cancellation needs to know what the speakers are playing, and this tap is
+        // the only place that signal exists. When the user has system audio switched off
+        // it is captured purely as a cancellation reference: `handleSystemAudio` returns
+        // before it can reach the mix or the writer.
+        let capturesAudioTap = config.capturesSystemAudio || wantsEchoCancellation
+        streamConfig.capturesAudio = capturesAudioTap
         if #available(macOS 14.2, *) {
             streamConfig.excludesCurrentProcessAudio = true
         }
@@ -319,7 +346,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-            if config.capturesSystemAudio {
+            if capturesAudioTap {
                 try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
             }
             try await stream.startCapture()
@@ -349,9 +376,10 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         }
 
         NSLog(
-            "StreamCap: recording started systemAudio=%d mic=%d",
+            "StreamCap: recording started systemAudio=%d mic=%d echoCancellation=%d",
             config.capturesSystemAudio ? 1 : 0,
-            wantsMic ? 1 : 0
+            wantsMic ? 1 : 0,
+            wantsEchoCancellation ? 1 : 0
         )
     }
 
@@ -393,6 +421,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         if boundary != nil {
             micCapture.setPaused(true)
             micRing.reset()
+            audioQueue.async { self.echoCanceller?.reset() }
         }
         return boundary.map(CMTimeGetSeconds)
     }
@@ -414,6 +443,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         if boundary != nil {
             micCapture.setPaused(false)
             micRing.reset()
+            audioQueue.async { self.echoCanceller?.reset() }
         }
         return boundary.map(CMTimeGetSeconds)
     }
@@ -637,7 +667,8 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             return MicOnlyTicket(
                 presentationTime: presentationTime,
                 generation: mediaGeneration,
-                micGain: micGain
+                micGain: micGain,
+                cancelsEcho: cancelsEcho
             )
         }
     }
@@ -705,9 +736,11 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
 
     private func handleSystemAudio(_ sampleBuffer: CMSampleBuffer) {
         guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
-        syncQueue.sync { didReceiveSystemAudio = true }
 
         let sourcePTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        // Taken before anything else so buffers this recording should not see — paused,
+        // or from before a resume — never reach the canceller either. Feeding it audio
+        // the microphone stream skipped would slide the two feeds out of alignment.
         guard let ticket = mediaTicket(for: sourcePTS) else { return }
 
         let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
@@ -717,17 +750,39 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             NSLog("StreamCap: failed to decode system audio buffer")
             return
         }
+
+        let route: AudioRoute = syncQueue.sync {
+            didReceiveSystemAudio = true
+            return AudioRoute(
+                mixesSystemAudio: capturesSystemAudio,
+                cancelsEcho: cancelsEcho,
+                usesSyntheticClock: usesSyntheticAudioClock
+            )
+        }
+
+        // The reference goes in before the microphone block it belongs to is processed:
+        // what the speakers are playing now is the echo the microphone will pick up a
+        // few tens of milliseconds from now.
+        if route.cancelsEcho {
+            echoCanceller?.pushReference(interleaved: system, channels: audioChannels, frameCount: frameCount)
+        }
+
+        // With system audio switched off this callback exists only to supply that
+        // reference — the mic-only timer owns the mix and the clock.
+        guard route.mixesSystemAudio else { return }
         emitSystemLevelIfNeeded(samples: system)
 
         // Once the synthetic clock has taken over, the mic-only timer owns the audio
         // timeline. Writing here too would interleave two clocks and corrupt the track.
-        guard !syncQueue.sync(execute: { usesSyntheticAudioClock }) else { return }
+        guard !route.usesSyntheticClock else { return }
 
         // Pull matching mic frames (already 48 kHz mono).
         var mic = [Float](repeating: 0, count: frameCount)
         mic.withUnsafeMutableBufferPointer { ptr in
-            if let base = ptr.baseAddress {
-                _ = micRing.read(into: base, count: frameCount)
+            guard let base = ptr.baseAddress else { return }
+            _ = micRing.read(into: base, count: frameCount)
+            if route.cancelsEcho {
+                echoCanceller?.process(mic: base, count: frameCount)
             }
         }
 
@@ -887,8 +942,10 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         let ch = audioChannels
         var mic = [Float](repeating: 0, count: frames)
         mic.withUnsafeMutableBufferPointer { ptr in
-            if let base = ptr.baseAddress {
-                _ = micRing.read(into: base, count: frames)
+            guard let base = ptr.baseAddress else { return }
+            _ = micRing.read(into: base, count: frames)
+            if ticket.cancelsEcho {
+                echoCanceller?.process(mic: base, count: frames)
             }
         }
 

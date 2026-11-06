@@ -87,6 +87,10 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     /// reference and the two paths that pull microphone frames run there.
     private let echoCanceller = EchoCanceller()
     private let compositor = FrameCompositor()
+    /// Reused on every audio callback instead of allocating. Confined to `audioQueue`,
+    /// like the canceller.
+    private let systemScratch = FloatScratch()
+    private let micScratch = FloatScratch()
 
     private var sessionStarted = false
     private var didReportWriterFailure = false
@@ -124,8 +128,6 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     private var lastSystemLevelEmission: TimeInterval = 0
     private var lastMixClippingEmission: TimeInterval = 0
 
-    private let audioSampleRate: Double = 48_000
-    private let audioChannels = 2
     private let micOnlyFrames = 480 // 10 ms
 
     private var compositeCamera = false
@@ -174,7 +176,6 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         // Keep the selected mic open even when gain starts at zero so live gain
         // changes can unmute it during the recording.
         wantsMic = config.selectedMicID != nil
-        micCapture.gain = 1
         micCapture.reducesNoise = config.reducesMicNoise
 
         // With no microphone there is no echo to cancel, and the reference tap below
@@ -223,8 +224,9 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         let scalesToFit: Bool
         /// Set only for region capture; `nil` leaves the stream on the whole filter.
         var sourceRect: CGRect?
-        switch config.target {
-        case .display(let requested):
+        /// A region is a display capture with a crop, not its own filter kind, so the
+        /// window exclusions matter there exactly as much as they do for a display.
+        func displayFilter(for requested: SCDisplay) throws -> (SCContentFilter, SCDisplay) {
             guard let display = content.displays.first(where: { $0.displayID == requested.displayID })
                 ?? content.displays.first
             else {
@@ -233,24 +235,21 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             let excludeWindows = content.windows.filter {
                 config.excludeWindowIDs.contains(CGWindowID($0.windowID))
             }
-            filter = SCContentFilter(display: display, excludingWindows: excludeWindows)
+            return (SCContentFilter(display: display, excludingWindows: excludeWindows), display)
+        }
+
+        switch config.target {
+        case .display(let requested):
+            let display: SCDisplay
+            (filter, display) = try displayFilter(for: requested)
             native = DisplayEnumerator.nativePixelSize(for: display)
             // The stream size already matches the display aspect, so scaling would only
             // introduce resampling error.
             scalesToFit = false
 
         case .region(let requested, let rect):
-            // A region is a display capture with a crop, not its own filter kind, so the
-            // window exclusions matter here exactly as much as they do for a display.
-            guard let display = content.displays.first(where: { $0.displayID == requested.displayID })
-                ?? content.displays.first
-            else {
-                throw ScreenRecorderError.noDisplay
-            }
-            let excludeWindows = content.windows.filter {
-                config.excludeWindowIDs.contains(CGWindowID($0.windowID))
-            }
-            filter = SCContentFilter(display: display, excludingWindows: excludeWindows)
+            let display: SCDisplay
+            (filter, display) = try displayFilter(for: requested)
             // `sourceRect` is in points; the encoder is sized in pixels. `display.frame`
             // is already Core Graphics space, so it can be passed through unconverted.
             let scale = DisplayEnumerator.backingScale(containingCoreGraphicsRect: display.frame)
@@ -314,8 +313,8 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         if #available(macOS 14.2, *) {
             streamConfig.excludesCurrentProcessAudio = true
         }
-        streamConfig.sampleRate = 48_000
-        streamConfig.channelCount = 2
+        streamConfig.sampleRate = Int(AudioMix.sampleRate)
+        streamConfig.channelCount = AudioMix.channels
 
         try prepareWriter(
             url: config.outputURL,
@@ -579,19 +578,37 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     }
 
     private func mediaTicket(for sourceTime: CMTime) -> MediaTicket? {
+        syncQueue.sync { makeMediaTicket(for: sourceTime) }
+    }
+
+    /// Must be called on `syncQueue`.
+    private func makeMediaTicket(for sourceTime: CMTime) -> MediaTicket? {
+        guard isRecording, !isPaused, sourceTime.isValid, sourceTime.isNumeric else {
+            return nil
+        }
+        if let resumeSourceCutoff, CMTimeCompare(sourceTime, resumeSourceCutoff) < 0 {
+            return nil
+        }
+        return MediaTicket(
+            presentationTime: CMTimeSubtract(sourceTime, accumulatedPauseDuration),
+            generation: mediaGeneration,
+            systemGain: systemGain,
+            micGain: micGain
+        )
+    }
+
+    /// The ticket and routing for one system-audio buffer, read in a single hop onto
+    /// `syncQueue`. Marks system audio as having arrived, which disarms the stall
+    /// watchdog — so it is only called once the buffer has decoded.
+    private func systemAudioTicket(for sourceTime: CMTime) -> (MediaTicket, AudioRoute)? {
         syncQueue.sync {
-            guard isRecording, !isPaused, sourceTime.isValid, sourceTime.isNumeric else {
-                return nil
-            }
-            if let resumeSourceCutoff, CMTimeCompare(sourceTime, resumeSourceCutoff) < 0 {
-                return nil
-            }
-            return MediaTicket(
-                presentationTime: CMTimeSubtract(sourceTime, accumulatedPauseDuration),
-                generation: mediaGeneration,
-                systemGain: systemGain,
-                micGain: micGain
-            )
+            guard let ticket = makeMediaTicket(for: sourceTime) else { return nil }
+            didReceiveSystemAudio = true
+            return (ticket, AudioRoute(
+                mixesSystemAudio: capturesSystemAudio,
+                cancelsEcho: cancelsEcho,
+                usesSyntheticClock: usesSyntheticAudioClock
+            ))
         }
     }
 
@@ -601,7 +618,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             guard let origin = syntheticClockOrigin ?? firstSampleTime else { return nil }
             let presentationTime = CMTimeAdd(
                 origin,
-                CMTime(value: audioFramesWritten, timescale: CMTimeScale(audioSampleRate))
+                CMTime(value: audioFramesWritten, timescale: CMTimeScale(AudioMix.sampleRate))
             )
             return MicOnlyTicket(
                 presentationTime: presentationTime,
@@ -685,87 +702,63 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
 
     private func handleSystemAudio(_ sampleBuffer: CMSampleBuffer) {
         guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
-
-        let sourcePTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        // Taken before anything else so buffers this recording should not see — paused,
-        // or from before a resume — never reach the canceller either. Feeding it audio
-        // the microphone stream skipped would slide the two feeds out of alignment.
-        guard let ticket = mediaTicket(for: sourcePTS) else { return }
-
         let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
         guard frameCount > 0 else { return }
 
-        guard var system = decodeSystemAudioInterleavedStereo(sampleBuffer) else {
+        let system = systemScratch.pointer(count: frameCount * AudioMix.channels)
+        guard decodeSystemAudioInterleavedStereo(sampleBuffer, frameCount: frameCount, into: system) else {
             NSLog("StreamCap: failed to decode system audio buffer")
             return
         }
 
-        let route: AudioRoute = syncQueue.sync {
-            didReceiveSystemAudio = true
-            return AudioRoute(
-                mixesSystemAudio: capturesSystemAudio,
-                cancelsEcho: cancelsEcho,
-                usesSyntheticClock: usesSyntheticAudioClock
-            )
-        }
+        // Checked before anything else touches the buffer, so buffers this recording
+        // should not see — paused, or from before a resume — never reach the canceller
+        // either. Feeding it audio the microphone stream skipped would slide the two
+        // feeds out of alignment.
+        let sourcePTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard let (ticket, route) = systemAudioTicket(for: sourcePTS) else { return }
 
         // The reference goes in before the microphone block it belongs to is processed:
         // what the speakers are playing now is the echo the microphone will pick up a
         // few tens of milliseconds from now.
         if route.cancelsEcho {
-            echoCanceller?.pushReference(interleaved: system, channels: audioChannels, frameCount: frameCount)
+            echoCanceller?.pushReference(interleaved: system, channels: AudioMix.channels, frameCount: frameCount)
         }
 
         // With system audio switched off this callback exists only to supply that
         // reference — the mic-only timer owns the mix and the clock.
         guard route.mixesSystemAudio else { return }
-        emitSystemLevelIfNeeded(samples: system)
+        emitSystemLevelIfNeeded(samples: system, count: frameCount * AudioMix.channels)
 
         // Once the synthetic clock has taken over, the mic-only timer owns the audio
         // timeline. Writing here too would interleave two clocks and corrupt the track.
         guard !route.usesSyntheticClock else { return }
 
         // Pull matching mic frames (already 48 kHz mono).
-        var mic = [Float](repeating: 0, count: frameCount)
-        mic.withUnsafeMutableBufferPointer { ptr in
-            guard let base = ptr.baseAddress else { return }
-            _ = micRing.read(into: base, count: frameCount)
-            if route.cancelsEcho {
-                echoCanceller?.process(mic: base, count: frameCount)
-            }
+        let mic = micScratch.pointer(count: frameCount)
+        micRing.read(into: mic, count: frameCount)
+        if route.cancelsEcho {
+            echoCanceller?.process(mic: mic, count: frameCount)
         }
 
-        let sGain = ticket.systemGain
-        let mGain = ticket.micGain
-        let ch = audioChannels
-
-        // Ensure stereo interleaved length.
-        if system.count < frameCount * ch {
-            system.append(contentsOf: repeatElement(Float(0), count: frameCount * ch - system.count))
-        }
-
-        var mixed = [Float](repeating: 0, count: frameCount * ch)
         var mixClipped = false
-        for f in 0..<frameCount {
-            let m = mic[f] * mGain
-            for c in 0..<ch {
-                let idx = f * ch + c
-                let combined = system[idx] * sGain + m
-                mixClipped = mixClipped || abs(combined) > 1
-                mixed[idx] = clampAudio(combined)
+        guard let out = AudioMix.makeSampleBuffer(
+            frameCount: frameCount,
+            presentationTime: ticket.presentationTime,
+            fill: { destination in
+                mixClipped = AudioMix.mix(
+                    system: system,
+                    systemGain: ticket.systemGain,
+                    mic: mic,
+                    micGain: ticket.micGain,
+                    frameCount: frameCount,
+                    into: destination
+                )
             }
-        }
+        ) else { return }
         if mixClipped {
             emitMixClippingIfNeeded()
         }
-
-        guard let out = makeFloatSampleBuffer(
-            interleaved: mixed,
-            channels: ch,
-            sampleRate: audioSampleRate,
-            frameCount: frameCount,
-            presentationTime: ticket.presentationTime
-        ) else { return }
 
         appendAudioSample(
             out,
@@ -783,20 +776,11 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         onMixedAudioClipping?()
     }
 
-    private func emitSystemLevelIfNeeded(samples: [Float]) {
+    private func emitSystemLevelIfNeeded(samples: UnsafePointer<Float>, count: Int) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastSystemLevelEmission >= 0.1, !samples.isEmpty else { return }
+        guard now - lastSystemLevelEmission >= 0.1, count > 0 else { return }
         lastSystemLevelEmission = now
-
-        var sumOfSquares: Float = 0
-        var peak: Float = 0
-        for sample in samples {
-            let amplitude = abs(sample)
-            sumOfSquares += amplitude * amplitude
-            peak = max(peak, amplitude)
-        }
-        let rms = sqrt(sumOfSquares / Float(samples.count))
-        onAudioLevel?(.system, AudioLevelSample(rms: rms, peak: peak))
+        onAudioLevel?(.system, .measure(samples, count: count))
     }
 
     // MARK: - Mic-only timer
@@ -888,30 +872,25 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         guard let ticket = micOnlyTicket() else { return }
 
         let frames = micOnlyFrames
-        let ch = audioChannels
-        var mic = [Float](repeating: 0, count: frames)
-        mic.withUnsafeMutableBufferPointer { ptr in
-            guard let base = ptr.baseAddress else { return }
-            _ = micRing.read(into: base, count: frames)
-            if ticket.cancelsEcho {
-                echoCanceller?.process(mic: base, count: frames)
-            }
+        let mic = micScratch.pointer(count: frames)
+        micRing.read(into: mic, count: frames)
+        if ticket.cancelsEcho {
+            echoCanceller?.process(mic: mic, count: frames)
         }
 
-        var mixed = [Float](repeating: 0, count: frames * ch)
-        for f in 0..<frames {
-            let s = clampAudio(mic[f] * ticket.micGain)
-            for c in 0..<ch {
-                mixed[f * ch + c] = s
-            }
-        }
-
-        guard let out = makeFloatSampleBuffer(
-            interleaved: mixed,
-            channels: ch,
-            sampleRate: audioSampleRate,
+        guard let out = AudioMix.makeSampleBuffer(
             frameCount: frames,
-            presentationTime: ticket.presentationTime
+            presentationTime: ticket.presentationTime,
+            fill: { destination in
+                AudioMix.mix(
+                    system: nil,
+                    systemGain: 0,
+                    mic: mic,
+                    micGain: ticket.micGain,
+                    frameCount: frames,
+                    into: destination
+                )
+            }
         ) else { return }
 
         appendAudioSample(
@@ -968,20 +947,23 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
 
     // MARK: - Decode / encode helpers
 
-    private func decodeSystemAudioInterleavedStereo(_ sampleBuffer: CMSampleBuffer) -> [Float]? {
+    /// Converts whatever ScreenCaptureKit delivered into `frameCount` frames of
+    /// interleaved stereo Float32 at `out`. Mono sources are copied to both channels.
+    private func decodeSystemAudioInterleavedStereo(
+        _ sampleBuffer: CMSampleBuffer,
+        frameCount: Int,
+        into out: UnsafeMutablePointer<Float>
+    ) -> Bool {
         guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc)
-        else { return nil }
+        else { return false }
 
         let asbd = asbdPtr.pointee
-        let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
-        guard frameCount > 0 else { return nil }
-
         let channels = Int(asbd.mChannelsPerFrame)
         let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
         let isNonInterleaved = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
         let isSignedInt = asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0
-        let outChannels = audioChannels
+        let outChannels = AudioMix.channels
 
         var sizeNeeded = 0
         CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
@@ -994,7 +976,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             flags: 0,
             blockBufferOut: nil
         )
-        guard sizeNeeded > 0 else { return nil }
+        guard sizeNeeded > 0 else { return false }
 
         let raw = UnsafeMutableRawPointer.allocate(byteCount: sizeNeeded, alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { raw.deallocate() }
@@ -1011,126 +993,46 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
             blockBufferOut: &blockBuffer
         )
-        guard status == noErr else { return nil }
+        guard status == noErr else { return false }
 
         let buffers = UnsafeMutableAudioBufferListPointer(abl)
-        var out = [Float](repeating: 0, count: frameCount * outChannels)
+        // Anything below that is not a recognised layout stays silent rather than noise.
+        out.update(repeating: 0, count: frameCount * outChannels)
 
         if isNonInterleaved {
-            for frame in 0..<frameCount {
-                for ch in 0..<outChannels {
-                    let srcCh = min(ch, max(channels - 1, 0), max(buffers.count - 1, 0))
-                    let sample: Float
-                    if isFloat, let data = buffers[srcCh].mData?.assumingMemoryBound(to: Float.self) {
-                        sample = data[frame]
-                    } else if isSignedInt, let data = buffers[srcCh].mData?.assumingMemoryBound(to: Int16.self) {
-                        sample = Float(data[frame]) / Float(Int16.max)
-                    } else {
-                        sample = 0
+            for ch in 0..<outChannels {
+                let srcCh = min(ch, max(channels - 1, 0), max(buffers.count - 1, 0))
+                guard let data = buffers[srcCh].mData else { continue }
+                if isFloat {
+                    let src = data.assumingMemoryBound(to: Float.self)
+                    for frame in 0..<frameCount {
+                        out[frame * outChannels + ch] = src[frame]
                     }
-                    out[frame * outChannels + ch] = sample
+                } else if isSignedInt {
+                    let src = data.assumingMemoryBound(to: Int16.self)
+                    for frame in 0..<frameCount {
+                        out[frame * outChannels + ch] = Float(src[frame]) / Float(Int16.max)
+                    }
                 }
             }
         } else if let data = buffers.first?.mData {
-            if isFloat {
-                let ptr = data.assumingMemoryBound(to: Float.self)
-                for frame in 0..<frameCount {
-                    for ch in 0..<outChannels {
-                        let srcCh = min(ch, max(channels - 1, 0))
-                        out[frame * outChannels + ch] = ptr[frame * max(channels, 1) + srcCh]
+            let stride = max(channels, 1)
+            for ch in 0..<outChannels {
+                let srcCh = min(ch, max(channels - 1, 0))
+                if isFloat {
+                    let src = data.assumingMemoryBound(to: Float.self)
+                    for frame in 0..<frameCount {
+                        out[frame * outChannels + ch] = src[frame * stride + srcCh]
                     }
-                }
-            } else if isSignedInt {
-                let ptr = data.assumingMemoryBound(to: Int16.self)
-                for frame in 0..<frameCount {
-                    for ch in 0..<outChannels {
-                        let srcCh = min(ch, max(channels - 1, 0))
-                        out[frame * outChannels + ch] = Float(ptr[frame * max(channels, 1) + srcCh]) / Float(Int16.max)
+                } else if isSignedInt {
+                    let src = data.assumingMemoryBound(to: Int16.self)
+                    for frame in 0..<frameCount {
+                        out[frame * outChannels + ch] = Float(src[frame * stride + srcCh]) / Float(Int16.max)
                     }
                 }
             }
         }
-        return out
-    }
-
-    private func makeFloatSampleBuffer(
-        interleaved: [Float],
-        channels: Int,
-        sampleRate: Float64,
-        frameCount: Int,
-        presentationTime: CMTime
-    ) -> CMSampleBuffer? {
-        var asbd = AudioStreamBasicDescription(
-            mSampleRate: sampleRate,
-            mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-            mBytesPerPacket: UInt32(MemoryLayout<Float>.size * channels),
-            mFramesPerPacket: 1,
-            mBytesPerFrame: UInt32(MemoryLayout<Float>.size * channels),
-            mChannelsPerFrame: UInt32(channels),
-            mBitsPerChannel: UInt32(MemoryLayout<Float>.size * 8),
-            mReserved: 0
-        )
-
-        var formatDescription: CMAudioFormatDescription?
-        guard CMAudioFormatDescriptionCreate(
-            allocator: kCFAllocatorDefault,
-            asbd: &asbd,
-            layoutSize: 0,
-            layout: nil,
-            magicCookieSize: 0,
-            magicCookie: nil,
-            extensions: nil,
-            formatDescriptionOut: &formatDescription
-        ) == noErr, let formatDescription else { return nil }
-
-        let dataSize = interleaved.count * MemoryLayout<Float>.size
-        var blockBuffer: CMBlockBuffer?
-        guard CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault,
-            memoryBlock: nil,
-            blockLength: dataSize,
-            blockAllocator: kCFAllocatorDefault,
-            customBlockSource: nil,
-            offsetToData: 0,
-            dataLength: dataSize,
-            flags: 0,
-            blockBufferOut: &blockBuffer
-        ) == noErr, let blockBuffer else { return nil }
-
-        interleaved.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                _ = CMBlockBufferReplaceDataBytes(
-                    with: base,
-                    blockBuffer: blockBuffer,
-                    offsetIntoDestination: 0,
-                    dataLength: dataSize
-                )
-            }
-        }
-
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: CMTimeScale(sampleRate)),
-            presentationTimeStamp: presentationTime,
-            decodeTimeStamp: .invalid
-        )
-
-        var sampleBuffer: CMSampleBuffer?
-        guard CMSampleBufferCreate(
-            allocator: kCFAllocatorDefault,
-            dataBuffer: blockBuffer,
-            dataReady: true,
-            makeDataReadyCallback: nil,
-            refcon: nil,
-            formatDescription: formatDescription,
-            sampleCount: frameCount,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
-            sampleSizeEntryCount: 0,
-            sampleSizeArray: nil,
-            sampleBufferOut: &sampleBuffer
-        ) == noErr else { return nil }
-        return sampleBuffer
+        return true
     }
 }
 
@@ -1166,13 +1068,6 @@ private final class UncheckedBox<Value>: @unchecked Sendable {
     init(_ value: Value) {
         self.value = value
     }
-}
-
-@inline(__always)
-private func clampAudio(_ x: Float) -> Float {
-    if x > 1 { return 1 }
-    if x < -1 { return -1 }
-    return x
 }
 
 enum DisplayEnumerator {

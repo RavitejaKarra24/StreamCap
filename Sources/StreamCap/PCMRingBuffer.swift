@@ -1,49 +1,47 @@
 import Foundation
 
-/// Simple thread-safe float PCM ring buffer used to bridge mic taps into the
-/// ScreenCaptureKit audio callback where system + mic are mixed.
+/// Thread-safe float PCM ring buffer that bridges the microphone capture thread to the
+/// recorder's audio queue, where system audio and microphone are mixed.
 final class PCMRingBuffer: @unchecked Sendable {
-    private var storage: [Float]
+    private let storage: UnsafeMutablePointer<Float>
+    private let capacity: Int
     private var readIndex = 0
-    private var writeIndex = 0
     private var available = 0
     private let lock = NSLock()
 
     init(capacity: Int) {
-        storage = Array(repeating: 0, count: max(capacity, 2048))
+        self.capacity = max(capacity, 2048)
+        storage = .allocate(capacity: self.capacity)
+        storage.initialize(repeating: 0, count: self.capacity)
     }
 
-    var capacity: Int { storage.count }
-
-    var availableCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return available
+    deinit {
+        storage.deallocate()
     }
 
     func reset() {
         lock.lock()
         defer { lock.unlock() }
         readIndex = 0
-        writeIndex = 0
         available = 0
     }
 
+    /// Appends `count` samples. When full, the oldest samples are overwritten: stale
+    /// audio is worth less than the newest.
     func write(_ samples: UnsafePointer<Float>, count: Int) {
         guard count > 0 else { return }
         lock.lock()
         defer { lock.unlock() }
 
-        for i in 0..<count {
-            storage[writeIndex] = samples[i]
-            writeIndex = (writeIndex + 1) % storage.count
-            if available < storage.count {
-                available += 1
-            } else {
-                // Overwrite oldest sample.
-                readIndex = (readIndex + 1) % storage.count
-            }
-        }
+        // Only the newest `capacity` samples can survive a write this large.
+        let kept = min(count, capacity)
+        let source = samples + (count - kept)
+        let writeIndex = (readIndex + available) % capacity
+        copyIn(source, count: kept, at: writeIndex)
+
+        let overflow = max(0, available + kept - capacity)
+        readIndex = (readIndex + overflow) % capacity
+        available = min(available + kept, capacity)
     }
 
     /// Reads up to `count` samples. Missing samples are filled with zeros.
@@ -54,27 +52,21 @@ final class PCMRingBuffer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        var real = 0
-        for i in 0..<count {
-            if available > 0 {
-                destination[i] = storage[readIndex]
-                readIndex = (readIndex + 1) % storage.count
-                available -= 1
-                real += 1
-            } else {
-                destination[i] = 0
-            }
-        }
+        let real = min(count, available)
+        let first = min(real, capacity - readIndex)
+        destination.update(from: storage + readIndex, count: first)
+        (destination + first).update(from: storage, count: real - first)
+        (destination + real).update(repeating: 0, count: count - real)
+
+        readIndex = (readIndex + real) % capacity
+        available -= real
         return real
     }
 
-    /// Drops samples without reading (used to discard pre-roll after warmup).
-    func discard(_ count: Int) {
-        guard count > 0 else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        let n = min(count, available)
-        readIndex = (readIndex + n) % storage.count
-        available -= n
+    /// Must hold `lock`. `count` is at most `capacity`.
+    private func copyIn(_ source: UnsafePointer<Float>, count: Int, at index: Int) {
+        let first = min(count, capacity - index)
+        (storage + index).update(from: source, count: first)
+        storage.update(from: source + first, count: count - first)
     }
 }

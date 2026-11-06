@@ -31,16 +31,14 @@ final class MicCapture: NSObject, @unchecked Sendable {
 
     static let targetSampleRate: Double = 48_000
 
-    /// Set before `start(deviceID:)` and left alone afterwards — live gain is applied
-    /// at mix time in `ScreenRecorder`, so the capture callback reads a constant here.
-    var gain: Float = 1.0
     /// Set before `start(deviceID:)`. Toggling it mid-recording is not supported: the
     /// suppressor has to relearn the room's noise floor, and doing that under a live
     /// mix would audibly duck the first fifth of a second.
     var reducesNoise = false
+    /// Gain is deliberately not applied here: `ScreenRecorder` applies it at mix time,
+    /// so it can change live during a recording.
     var onLevel: (@Sendable (AudioLevelSample) -> Void)?
-    private(set) var sampleRate: Double = MicCapture.targetSampleRate
-    private(set) var didReceiveAudio = false
+    private var didReceiveAudio = false
     private(set) var activeDeviceName: String = ""
     /// Restored when capture stops so we don't leave AirPods as the system default forever.
     private var previousDefaultInput: AudioDeviceID?
@@ -182,7 +180,6 @@ final class MicCapture: NSObject, @unchecked Sendable {
         didReceiveAudio = false
         activeDeviceName = captureDevice.localizedName
         ring.reset()
-        sampleRate = Self.targetSampleRate
 
         session.startRunning()
         isRunning = true
@@ -264,40 +261,19 @@ extension MicCapture: AVCaptureAudioDataOutputSampleBufferDelegate {
 
         let convertedFrames = Int(converted.frameLength)
         guard convertedFrames > 0 else { return }
-        let g = gain
 
         // Noise reduction runs before metering so the meter shows what is actually
         // being written, not a louder signal the file will never contain.
-        var cleaned: [Float]?
         if reducesNoise, let noiseSuppressor {
-            cleaned = noiseSuppressor.process(data[0], count: convertedFrames)
+            let cleaned = noiseSuppressor.process(data[0], count: convertedFrames)
             // The suppressor withholds samples while its first frame fills; there is
             // simply nothing to write yet.
-            if cleaned?.isEmpty == true { return }
-        }
-
-        let write: (UnsafePointer<Float>, Int) -> Void = { [ring] src, frames in
-            self.emitLevelIfNeeded(samples: src, count: frames)
-            if abs(g - 1) < 0.0001 {
-                ring.write(src, count: frames)
-            } else {
-                var scaled = [Float](repeating: 0, count: frames)
-                for i in 0..<frames {
-                    let s = src[i] * g
-                    scaled[i] = min(1, max(-1, s))
-                }
-                scaled.withUnsafeBufferPointer { ptr in
-                    if let base = ptr.baseAddress { ring.write(base, count: frames) }
-                }
-            }
-        }
-
-        if let cleaned {
+            guard !cleaned.isEmpty else { return }
             cleaned.withUnsafeBufferPointer { ptr in
-                if let base = ptr.baseAddress { write(base, cleaned.count) }
+                deliver(ptr.baseAddress!, count: ptr.count)
             }
         } else {
-            write(data[0], convertedFrames)
+            deliver(data[0], count: convertedFrames)
         }
 
         if !didReceiveAudio {
@@ -312,20 +288,16 @@ extension MicCapture: AVCaptureAudioDataOutputSampleBufferDelegate {
         }
     }
 
+    private func deliver(_ samples: UnsafePointer<Float>, count: Int) {
+        emitLevelIfNeeded(samples: samples, count: count)
+        ring.write(samples, count: count)
+    }
+
     private func emitLevelIfNeeded(samples: UnsafePointer<Float>, count: Int) {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastLevelEmission >= 0.1 else { return }
         lastLevelEmission = now
-
-        var sumOfSquares: Float = 0
-        var peak: Float = 0
-        for index in 0..<count {
-            let amplitude = abs(samples[index])
-            sumOfSquares += amplitude * amplitude
-            peak = max(peak, amplitude)
-        }
-        let rms = sqrt(sumOfSquares / Float(max(count, 1)))
-        onLevel?(AudioLevelSample(rms: rms, peak: peak))
+        onLevel?(.measure(samples, count: count))
     }
 }
 
@@ -638,21 +610,18 @@ extension MicCapture {
     }
 
     fileprivate func convertDraining(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        // Already 48 kHz mono float: `input` is a buffer this callback just built, so
+        // it can be handed on as it is.
         if input.format.sampleRate == Self.targetSampleRate,
            input.format.channelCount == 1,
            input.format.commonFormat == .pcmFormatFloat32,
-           let ch = input.floatChannelData
+           input.floatChannelData != nil
         {
-            guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: input.frameLength) else { return nil }
-            out.frameLength = input.frameLength
-            out.floatChannelData![0].update(from: ch[0], count: Int(input.frameLength))
-            return out
+            return input
         }
 
         if converter == nil || converterInFormat != input.format {
-            // Prefer converting through an intermediate float format when needed.
-            let source: AVAudioFormat = input.format
-            guard let c = AVAudioConverter(from: source, to: targetFormat) else {
+            guard let c = AVAudioConverter(from: input.format, to: targetFormat) else {
                 return linearResampleMono(input)
             }
             // Voice capture does not benefit from the most CPU-intensive resampler mode.
@@ -670,11 +639,12 @@ extension MicCapture {
         // AirPods often run at 16–24 kHz — capacity must cover upsample.
         let ratio = Self.targetSampleRate / max(input.format.sampleRate, 1)
         let estimate = AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)) + 256
-        var collected = [Float]()
-        collected.reserveCapacity(Int(estimate))
+        var chunks: [AVAudioPCMBuffer] = []
         var provided = false
         var error: NSError?
 
+        // Normally one pass drains everything; the loop covers a resampler that
+        // holds some frames back for the next call.
         while true {
             guard let chunk = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: max(estimate, 1024)) else { break }
             let status = converter.convert(to: chunk, error: &error) { _, st in
@@ -688,14 +658,20 @@ extension MicCapture {
             }
             if let error {
                 NSLog("StreamCap: mic convert error \(error.localizedDescription)")
-                return collected.isEmpty ? linearResampleMono(input) : bufferFrom(collected)
+                break
             }
-            if chunk.frameLength > 0, let d = chunk.floatChannelData {
-                collected.append(contentsOf: UnsafeBufferPointer(start: d[0], count: Int(chunk.frameLength)))
-            }
+            if chunk.frameLength > 0 { chunks.append(chunk) }
             if status != .haveData { break }
         }
-        return collected.isEmpty ? linearResampleMono(input) : bufferFrom(collected)
+
+        switch chunks.count {
+        case 0: return linearResampleMono(input)
+        case 1: return chunks[0]
+        default:
+            return bufferFrom(chunks.flatMap { chunk in
+                UnsafeBufferPointer(start: chunk.floatChannelData![0], count: Int(chunk.frameLength))
+            })
+        }
     }
 
     private func bufferFrom(_ samples: [Float]) -> AVAudioPCMBuffer? {

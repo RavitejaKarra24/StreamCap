@@ -234,9 +234,13 @@ final class EchoCanceller {
     func pushReference(_ samples: UnsafePointer<Float>, count: Int) {
         guard count > 0 else { return }
         referenceInput.append(contentsOf: UnsafeBufferPointer(start: samples, count: count))
-        // Both feeds run at 48 kHz wall-clock, so this only trips when one of them
-        // stalls (a dropped ScreenCaptureKit buffer, a hitching timer). Dropping the
-        // oldest reference stops the two sliding permanently out of alignment.
+        trimReference()
+    }
+
+    /// Both feeds run at 48 kHz wall-clock, so this only trips when one of them stalls
+    /// (a dropped ScreenCaptureKit buffer, a hitching timer). Dropping the oldest
+    /// reference stops the two sliding permanently out of alignment.
+    private func trimReference() {
         let ceiling = fftSize * 4
         if referenceInput.count > ceiling {
             referenceInput.removeFirst(referenceInput.count - ceiling)
@@ -245,26 +249,22 @@ final class EchoCanceller {
 
     /// Convenience feed for the interleaved buffer ScreenCaptureKit hands over.
     /// Channels are averaged; the echo path sums them acoustically anyway.
-    func pushReference(interleaved: [Float], channels: Int, frameCount: Int) {
-        guard channels > 0, frameCount > 0, interleaved.count >= frameCount * channels else { return }
+    func pushReference(interleaved: UnsafePointer<Float>, channels: Int, frameCount: Int) {
+        guard channels > 0, frameCount > 0 else { return }
         if channels == 1 {
-            interleaved.withUnsafeBufferPointer { buffer in
-                if let base = buffer.baseAddress { pushReference(base, count: frameCount) }
-            }
+            pushReference(interleaved, count: frameCount)
             return
         }
-        var mono = [Float](repeating: 0, count: frameCount)
+        referenceInput.reserveCapacity(referenceInput.count + frameCount)
         let scale = 1 / Float(channels)
         for frame in 0..<frameCount {
             var sum: Float = 0
             for channel in 0..<channels {
                 sum += interleaved[frame * channels + channel]
             }
-            mono[frame] = sum * scale
+            referenceInput.append(sum * scale)
         }
-        mono.withUnsafeBufferPointer { buffer in
-            if let base = buffer.baseAddress { pushReference(base, count: frameCount) }
-        }
+        trimReference()
     }
 
     /// Cleans `count` microphone samples in place.

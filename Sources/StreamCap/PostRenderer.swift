@@ -2,7 +2,6 @@ import AVFoundation
 import CoreImage
 import CoreMedia
 import Foundation
-import VideoToolbox
 
 /// Applies post-recording polish: auto-zoom, click ripples, motion blur, background,
 /// padding, rounding, shadow, trim, and speed.
@@ -114,8 +113,11 @@ final class PostRenderer: @unchecked Sendable {
         }
         reader.add(videoOutput)
 
+        // At any speed other than 1 the audio would drift out of sync frame by frame,
+        // so the output is left without it — and the track is not decoded at all.
+        let keepsAudio = abs(speed - 1) < 0.001
         var audioOutput: AVAssetReaderTrackOutput?
-        if let audioTrack {
+        if keepsAudio, let audioTrack {
             let output = AVAssetReaderTrackOutput(
                 track: audioTrack,
                 outputSettings: [
@@ -140,26 +142,15 @@ final class PostRenderer: @unchecked Sendable {
         let writer = try AVAssetWriter(outputURL: destination, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
 
-        let bitrate = Int(Double(width * height) * codec.bitsPerPixel)
-        var compression: [String: Any] = [
-            AVVideoAverageBitRateKey: bitrate,
-            AVVideoMaxKeyFrameIntervalKey: Int(fps * 2),
-            AVVideoAllowFrameReorderingKey: true,
-        ]
-        switch codec {
-        case .h264:
-            compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
-        case .hevc:
-            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main_AutoLevel
-        }
         let videoInput = AVAssetWriterInput(
             mediaType: .video,
-            outputSettings: [
-                AVVideoCodecKey: codec == .hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
-                AVVideoWidthKey: width,
-                AVVideoHeightKey: height,
-                AVVideoCompressionPropertiesKey: compression,
-            ]
+            outputSettings: codec.outputSettings(
+                width: width,
+                height: height,
+                fps: Int(fps.rounded()),
+                // Offline output is written in one piece, so B-frames are safe here.
+                allowsFrameReordering: true
+            )
         )
         videoInput.expectsMediaDataInRealTime = false
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
@@ -208,85 +199,88 @@ final class PostRenderer: @unchecked Sendable {
             settings: settings
         )
         let totalDuration = (sourceEnd - sourceStart) / speed
+        let clicks = track?.clicks ?? []
 
-        // MARK: Video pass
-
-        let videoQueue = DispatchQueue(label: "com.streamcap.postrender.video")
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            videoInput.requestMediaDataWhenReady(on: videoQueue) { [weak self] in
-                guard let self else { return }
-                while videoInput.isReadyForMoreMediaData {
-                    if self.cancelled {
-                        reader.cancelReading()
-                        videoInput.markAsFinished()
-                        continuation.resume(throwing: RenderError.cancelled)
-                        return
-                    }
-                    guard let sample = videoOutput.copyNextSampleBuffer() else {
-                        videoInput.markAsFinished()
-                        continuation.resume()
-                        return
-                    }
-                    guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { continue }
-
-                    // Presentation time is measured from the trim point, then divided
-                    // by the speed so the output timeline is the sped-up one. Effects
-                    // are looked up at the *source* time, because that is the clock
-                    // the cursor track was recorded against.
-                    let sourceTime = CMSampleBufferGetPresentationTimeStamp(sample).seconds
-                    let relativeTime = max(0, sourceTime - sourceStart)
-                    let outputTime = CMTime(
-                        seconds: relativeTime / speed,
-                        preferredTimescale: 600
-                    )
-
-                    let trackTime = relativeTime + sourceStart
-                    let zoom = plan.state(at: trackTime)
-                    let rendered = effects.apply(
-                        to: pixelBuffer,
-                        zoomScale: zoom.scale,
-                        zoomFocus: zoom.focus,
-                        clicks: track?.clicks ?? [],
-                        time: trackTime
-                    )
-                    adaptor.append(rendered, withPresentationTime: outputTime)
-
-                    if totalDuration > 0 {
-                        progress(min(1, (relativeTime / speed) / totalDuration))
-                    }
-                }
-            }
-        }
-
-        // MARK: Audio pass
+        // MARK: Video and audio passes
         //
-        // Audio is passed through untouched apart from trimming. Speed changes are
-        // deliberately *not* applied to it: pitch-correct time stretching is a
-        // different problem, and a chipmunked voice is worse than a muted one.
-        if let audioInput, let audioOutput {
-            let audioQueue = DispatchQueue(label: "com.streamcap.postrender.audio")
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                audioInput.requestMediaDataWhenReady(on: audioQueue) {
-                    while audioInput.isReadyForMoreMediaData {
-                        guard !self.cancelled, let sample = audioOutput.copyNextSampleBuffer() else {
-                            audioInput.markAsFinished()
-                            continuation.resume()
-                            return
-                        }
-                        if abs(speed - 1) < 0.001 {
-                            audioInput.append(sample)
-                        }
-                        // At any other speed the audio would drift out of sync frame by
-                        // frame, so the track is left silent rather than wrong.
-                    }
+        // Both tracks are drained at the same time. `AVAssetReader` interleaves them
+        // from one file, and reading one to the end before starting the other makes
+        // it buffer the whole second track in memory — or stall outright.
+        //
+        // Audio is passed through untouched apart from trimming; see `keepsAudio`.
+        let failure = FailureBox()
+        let group = DispatchGroup()
+
+        group.enter()
+        let pass = VideoPass(
+            reader: reader,
+            output: videoOutput,
+            writer: writer,
+            input: videoInput,
+            adaptor: adaptor,
+            effects: effects
+        )
+        pass.input.requestMediaDataWhenReady(on: DispatchQueue(label: "com.streamcap.postrender.video")) { [self] in
+            func finish(_ error: Error? = nil) {
+                guard !pass.isFinished else { return }
+                pass.isFinished = true
+                if let error {
+                    failure.record(error)
+                    pass.reader.cancelReading()
+                }
+                pass.input.markAsFinished()
+                group.leave()
+            }
+            while !pass.isFinished, pass.input.isReadyForMoreMediaData {
+                if cancelled { return finish(RenderError.cancelled) }
+                guard let sample = pass.output.copyNextSampleBuffer() else { return finish() }
+                guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { continue }
+
+                // Presentation time is measured from the trim point, then divided by
+                // the speed so the output timeline is the sped-up one. Effects are
+                // looked up at the *source* time, because that is the clock the cursor
+                // track was recorded against.
+                let sourceTime = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+                let relativeTime = max(0, sourceTime - sourceStart)
+                let outputTime = CMTime(seconds: relativeTime / speed, preferredTimescale: 600)
+
+                let trackTime = relativeTime + sourceStart
+                let zoom = plan.state(at: trackTime)
+                let rendered = pass.effects.apply(
+                    to: pixelBuffer,
+                    zoomScale: zoom.scale,
+                    zoomFocus: zoom.focus,
+                    clicks: clicks,
+                    time: trackTime
+                )
+                // A failed append means the writer has failed; every later frame would
+                // fail too, so stop decoding instead of churning through the rest.
+                guard pass.adaptor.append(rendered, withPresentationTime: outputTime) else {
+                    return finish(RenderError.writerFailed(pass.writer.error?.localizedDescription ?? "unknown"))
+                }
+
+                if totalDuration > 0 {
+                    progress(min(1, (relativeTime / speed) / totalDuration))
                 }
             }
         }
 
-        if cancelled {
+        if let audioInput, let audioOutput {
+            group.enter()
+            audioInput.pump(
+                from: audioOutput,
+                on: DispatchQueue(label: "com.streamcap.postrender.audio"),
+                group: group,
+                isCancelled: { [weak self] in self?.cancelled ?? true }
+            )
+        }
+
+        await group.wait()
+
+        if cancelled || failure.error != nil {
             writer.cancelWriting()
             try? FileManager.default.removeItem(at: destination)
-            throw RenderError.cancelled
+            throw cancelled ? RenderError.cancelled : failure.error!
         }
 
         await writer.finishWriting()
@@ -360,20 +354,23 @@ private final class FrameEffects {
             }
         }
 
-        // 3. Motion blur — blend the previous rendered frame in at low weight. Cheaper
-        //    and steadier than CIMotionBlur, which needs a direction and smears static
-        //    content whenever the estimate is wrong.
+        // 3. Motion blur — mix 22% of the previous frame into this one. Cheaper and
+        //    steadier than CIMotionBlur, which needs a direction and smears static
+        //    content whenever the estimate is wrong; here a still screen blends with
+        //    an identical copy of itself and comes out unchanged.
+        //
+        //    The previous frame is kept *before* blending. Keeping the blended result
+        //    instead would chain every frame's graph onto the one before it, so render
+        //    cost would grow with every frame of the recording.
         if settings.motionBlur {
-            if let previous = previousFrame {
-                let blended = image.applyingFilter("CISourceOverCompositing", parameters: [
-                    kCIInputBackgroundImageKey: previous,
-                ])
-                image = image.applyingFilter("CIDissolveTransition", parameters: [
-                    kCIInputTargetImageKey: blended,
-                    kCIInputTimeKey: 0.22,
+            let unblended = image.cropped(to: full)
+            if let previousFrame {
+                image = unblended.applyingFilter("CIDissolveTransition", parameters: [
+                    kCIInputTargetImageKey: previousFrame,
+                    kCIInputTimeKey: Self.motionBlurWeight,
                 ])
             }
-            previousFrame = image.cropped(to: full)
+            previousFrame = unblended
         }
 
         // 4. Padding, rounding, shadow, background — all one composite, and all
@@ -390,6 +387,8 @@ private final class FrameEffects {
     }
 
     private static let rippleDuration: Double = 0.45
+    /// Share of the previous frame mixed into the current one.
+    private static let motionBlurWeight: Double = 0.22
 
     private func makeRipple(
         click: CursorTrackFile.Click,
@@ -526,5 +525,92 @@ private final class FrameEffects {
         }
         background = image
         return image
+    }
+}
+
+/// The objects the video pass drives. None of them is `Sendable`, but once the pass
+/// starts they are touched only from its serial queue, and the caller waits for it
+/// to finish before using the reader or writer again.
+private final class VideoPass: @unchecked Sendable {
+    let reader: AVAssetReader
+    let output: AVAssetReaderTrackOutput
+    let writer: AVAssetWriter
+    let input: AVAssetWriterInput
+    let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    let effects: FrameEffects
+    var isFinished = false
+
+    init(
+        reader: AVAssetReader,
+        output: AVAssetReaderTrackOutput,
+        writer: AVAssetWriter,
+        input: AVAssetWriterInput,
+        adaptor: AVAssetWriterInputPixelBufferAdaptor,
+        effects: FrameEffects
+    ) {
+        self.reader = reader
+        self.output = output
+        self.writer = writer
+        self.input = input
+        self.adaptor = adaptor
+        self.effects = effects
+    }
+}
+
+/// The first error either render pass hit. The passes run on separate queues.
+private final class FailureBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Error?
+
+    var error: Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func record(_ error: Error) {
+        lock.lock()
+        if stored == nil { stored = error }
+        lock.unlock()
+    }
+}
+
+private extension AVAssetWriterInput {
+    /// Copies every sample from `output` into this input on `queue`, then marks the
+    /// input finished and leaves `group`. Enter `group` before calling.
+    ///
+    /// Stops early, without error, once `isCancelled` returns true or an append fails;
+    /// the caller reads the writer's status afterwards to tell the two apart. Every
+    /// track of one reader must be drained concurrently like this: draining them one
+    /// after another makes `AVAssetReader` buffer the waiting tracks, or stall.
+    func pump(
+        from output: AVAssetReaderOutput,
+        on queue: DispatchQueue,
+        group: DispatchGroup,
+        isCancelled: @escaping () -> Bool = { false }
+    ) {
+        var finished = false
+        requestMediaDataWhenReady(on: queue) { [self] in
+            while !finished, isReadyForMoreMediaData {
+                guard !isCancelled(),
+                      let sample = output.copyNextSampleBuffer(),
+                      append(sample)
+                else {
+                    finished = true
+                    markAsFinished()
+                    group.leave()
+                    return
+                }
+            }
+        }
+    }
+}
+
+private extension DispatchGroup {
+    /// Suspends until every `enter` has been balanced by a `leave`.
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            notify(queue: .global()) { continuation.resume() }
+        }
     }
 }

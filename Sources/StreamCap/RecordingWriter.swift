@@ -24,32 +24,17 @@ struct RecordingWriter {
         writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
         writer.shouldOptimizeForNetworkUse = true
 
-        let bitRate = Int(Double(width * height) * codec.bitsPerPixel)
-        var compression: [String: Any] = [
-            AVVideoAverageBitRateKey: bitRate,
-            AVVideoExpectedSourceFrameRateKey: fps,
-            AVVideoMaxKeyFrameIntervalKey: fps * 2,
-            // Screen updates arrive in bursts with idle gaps. Reordered frames can
-            // cross movie-fragment boundaries and fail the writer with -16341.
-            AVVideoAllowFrameReorderingKey: false,
-        ]
-        let codecType: AVVideoCodecType
-        switch codec {
-        case .h264:
-            codecType = .h264
-            compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
-        case .hevc:
-            codecType = .hevc
-            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main_AutoLevel as String
-        }
-
-        let videoSettings: [String: Any] = [
-            AVVideoCodecKey: codecType,
-            AVVideoWidthKey: width,
-            AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: compression,
-        ]
-        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        let videoInput = AVAssetWriterInput(
+            mediaType: .video,
+            outputSettings: codec.outputSettings(
+                width: width,
+                height: height,
+                fps: fps,
+                // Screen updates arrive in bursts with idle gaps. Reordered frames can
+                // cross movie-fragment boundaries and fail the writer with -16341.
+                allowsFrameReordering: false
+            )
+        )
         videoInput.expectsMediaDataInRealTime = true
 
         let adaptor = AVAssetWriterInputPixelBufferAdaptor(
@@ -87,5 +72,34 @@ struct RecordingWriter {
         self.videoInput = videoInput
         self.audioInput = includesAudio ? audioInput : nil
         self.pixelAdaptor = adaptor
+    }
+}
+
+extension VideoCodecOption {
+    /// `AVAssetWriterInput` video settings shared by the live recorder and the
+    /// post-recording renderer, so both encode a given codec the same way.
+    func outputSettings(width: Int, height: Int, fps: Int, allowsFrameReordering: Bool) -> [String: Any] {
+        let codecType: AVVideoCodecType
+        let profile: String
+        switch self {
+        case .h264:
+            codecType = .h264
+            profile = AVVideoProfileLevelH264HighAutoLevel
+        case .hevc:
+            codecType = .hevc
+            profile = kVTProfileLevel_HEVC_Main_AutoLevel as String
+        }
+        return [
+            AVVideoCodecKey: codecType,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: Int(Double(width * height) * bitsPerPixel),
+                AVVideoExpectedSourceFrameRateKey: fps,
+                AVVideoMaxKeyFrameIntervalKey: fps * 2,
+                AVVideoAllowFrameReorderingKey: allowsFrameReordering,
+                AVVideoProfileLevelKey: profile,
+            ] as [String: Any],
+        ]
     }
 }

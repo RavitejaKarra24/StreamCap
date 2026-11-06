@@ -25,69 +25,9 @@ final class PostRendererTests: XCTestCase {
 
     // MARK: Fixture
 
-    /// Writes a short silent MP4 whose frames are a moving bright square, so a render
-    /// that drops or reorders frames is visible in the output rather than silent.
-    private func makeFixture(
-        seconds: Double = 2,
-        fps: Int = 24,
-        width: Int = 320,
-        height: Int = 240
-    ) throws -> URL {
+    private func makeFixture(seconds: Double = 2, withAudio: Bool = false) throws -> URL {
         let url = directory.appendingPathComponent("source.mp4")
-        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        let input = AVAssetWriterInput(
-            mediaType: .video,
-            outputSettings: [
-                AVVideoCodecKey: AVVideoCodecType.h264,
-                AVVideoWidthKey: width,
-                AVVideoHeightKey: height,
-            ]
-        )
-        input.expectsMediaDataInRealTime = false
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: input,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-            ]
-        )
-        writer.add(input)
-        XCTAssertTrue(writer.startWriting())
-        writer.startSession(atSourceTime: .zero)
-
-        let context = CIContext()
-        let frameCount = Int(seconds * Double(fps))
-        for frame in 0..<frameCount {
-            var buffer: CVPixelBuffer?
-            CVPixelBufferCreate(
-                kCFAllocatorDefault, width, height,
-                kCVPixelFormatType_32BGRA,
-                [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
-                &buffer
-            )
-            guard let buffer else { throw XCTSkip("could not allocate a pixel buffer") }
-
-            let progress = CGFloat(frame) / CGFloat(max(frameCount - 1, 1))
-            let square = CIImage(color: CIColor.white).cropped(to: CGRect(
-                x: progress * CGFloat(width - 40), y: CGFloat(height) / 2 - 20,
-                width: 40, height: 40
-            ))
-            let background = CIImage(color: CIColor(red: 0.1, green: 0.1, blue: 0.1))
-                .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
-            context.render(square.composited(over: background), to: buffer)
-
-            while !input.isReadyForMoreMediaData {
-                Thread.sleep(forTimeInterval: 0.005)
-            }
-            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps)))
-        }
-        input.markAsFinished()
-
-        let finished = expectation(description: "fixture written")
-        writer.finishWriting { finished.fulfill() }
-        wait(for: [finished], timeout: 30)
-        XCTAssertEqual(writer.status, .completed, "fixture writer failed: \(String(describing: writer.error))")
+        try TestMovie.write(to: url, seconds: seconds, withAudio: withAudio)
         return url
     }
 
@@ -248,6 +188,116 @@ final class PostRendererTests: XCTestCase {
         XCTAssertEqual(output.frames, input.frames)
     }
 
+    func testAudioIsCarriedThroughAtNormalSpeed() async throws {
+        let source = try makeFixture(seconds: 2, withAudio: true)
+        let destination = directory.appendingPathComponent("with-audio.mp4")
+
+        try await PostRenderer().render(
+            source: source,
+            destination: destination,
+            track: nil,
+            settings: .cinematic,
+            codec: .h264,
+            progress: { _ in }
+        )
+
+        let audio = try await AVURLAsset(url: destination).loadTracks(withMediaType: .audio)
+        let track = try XCTUnwrap(audio.first, "the render dropped the audio track")
+        let duration = try await track.load(.timeRange).duration.seconds
+        XCTAssertEqual(duration, 2, accuracy: 0.2)
+        let output = try await inspect(destination)
+        let input = try await inspect(source)
+        XCTAssertEqual(output.frames, input.frames, "reading audio alongside video lost frames")
+    }
+
+    func testSpeedChangeLeavesAudioOut() async throws {
+        // Unstretched audio would drift out of sync, so a sped-up render has none.
+        let source = try makeFixture(seconds: 2, withAudio: true)
+        let destination = directory.appendingPathComponent("fast-audio.mp4")
+
+        var settings = PolishSettings.disabled
+        settings.speed = 2
+        try await PostRenderer().render(
+            source: source,
+            destination: destination,
+            track: nil,
+            settings: settings,
+            codec: .h264,
+            progress: { _ in }
+        )
+
+        let audio = try await AVURLAsset(url: destination).loadTracks(withMediaType: .audio)
+        XCTAssertTrue(audio.isEmpty)
+        let output = try await inspect(destination)
+        XCTAssertEqual(output.duration, 1.0, accuracy: 0.2)
+    }
+
+    /// Motion blur used to blend each frame with itself, so it changed nothing while
+    /// chaining every frame's CoreImage graph onto the last one — render time grew
+    /// with every frame. A moving square must now leave a trail.
+    func testMotionBlurBlendsInThePreviousFrame() async throws {
+        let source = try makeFixture(seconds: 1)
+        var settings = PolishSettings.disabled
+
+        func render(blur: Bool) async throws -> [[UInt8]] {
+            settings.motionBlur = blur
+            let destination = directory.appendingPathComponent("blur-\(blur).mp4")
+            try await PostRenderer().render(
+                source: source,
+                destination: destination,
+                track: nil,
+                settings: settings,
+                codec: .h264,
+                progress: { _ in }
+            )
+            return try greenChannelFrames(destination)
+        }
+
+        let sharp = try await render(blur: false)
+        let blurred = try await render(blur: true)
+        XCTAssertEqual(sharp.count, blurred.count)
+
+        // The first frame has nothing to blend with.
+        XCTAssertLessThan(maximumDifference(sharp[0], blurred[0]), 12)
+        // Later frames carry 22% of the previous one, where the square just was.
+        let later = (1..<sharp.count).map { maximumDifference(sharp[$0], blurred[$0]) }
+        XCTAssertGreaterThan(later.max() ?? 0, 30, "motion blur did not change any moving pixels")
+    }
+
+    /// The green byte of every pixel of every decoded frame.
+    private func greenChannelFrames(_ url: URL) throws -> [[UInt8]] {
+        let asset = AVURLAsset(url: url)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(
+            track: try XCTUnwrap(asset.tracks(withMediaType: .video).first),
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
+        reader.add(output)
+        reader.startReading()
+        var frames: [[UInt8]] = []
+        while let sample = output.copyNextSampleBuffer(), let buffer = CMSampleBufferGetImageBuffer(sample) {
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            let width = CVPixelBufferGetWidth(buffer)
+            let height = CVPixelBufferGetHeight(buffer)
+            let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
+            var frame = [UInt8]()
+            frame.reserveCapacity(width * height)
+            for y in 0..<height {
+                for x in 0..<width {
+                    frame.append(base[y * rowBytes + x * 4 + 1])
+                }
+            }
+            frames.append(frame)
+        }
+        return frames
+    }
+
+    private func maximumDifference(_ a: [UInt8], _ b: [UInt8]) -> Int {
+        zip(a, b).reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) }
+    }
+
     func testEmptyTrimRangeIsRejectedRatherThanWritingAnEmptyFile() async throws {
         let source = try makeFixture(seconds: 1)
         let destination = directory.appendingPathComponent("empty.mp4")
@@ -313,52 +363,7 @@ final class GIFExporterTests: XCTestCase {
 
     private func makeFixture(seconds: Double) throws -> URL {
         let url = directory.appendingPathComponent("source.mp4")
-        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        let width = 160
-        let height = 120
-        let fps = 24
-        let input = AVAssetWriterInput(
-            mediaType: .video,
-            outputSettings: [
-                AVVideoCodecKey: AVVideoCodecType.h264,
-                AVVideoWidthKey: width,
-                AVVideoHeightKey: height,
-            ]
-        )
-        input.expectsMediaDataInRealTime = false
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: input,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-            ]
-        )
-        writer.add(input)
-        XCTAssertTrue(writer.startWriting())
-        writer.startSession(atSourceTime: .zero)
-
-        let context = CIContext()
-        for frame in 0..<Int(seconds * Double(fps)) {
-            var buffer: CVPixelBuffer?
-            CVPixelBufferCreate(
-                kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
-                [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer
-            )
-            guard let buffer else { throw XCTSkip("could not allocate a pixel buffer") }
-            let shade = CGFloat(frame % 24) / 24
-            context.render(
-                CIImage(color: CIColor(red: shade, green: 0.3, blue: 0.6))
-                    .cropped(to: CGRect(x: 0, y: 0, width: width, height: height)),
-                to: buffer
-            )
-            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.005) }
-            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps)))
-        }
-        input.markAsFinished()
-        let done = expectation(description: "fixture")
-        writer.finishWriting { done.fulfill() }
-        wait(for: [done], timeout: 30)
+        try TestMovie.write(to: url, seconds: seconds, width: 160, height: 120)
         return url
     }
 

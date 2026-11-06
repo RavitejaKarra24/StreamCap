@@ -66,27 +66,13 @@ struct CursorTrackFile: Codable {
 /// prompt, which is a separate decision from this one.
 @MainActor
 final class CursorTracker {
-    private var samples: [CursorTrackFile.Sample] = []
-    private var clicks: [CursorTrackFile.Click] = []
+    private let state = CursorTrackState()
     private var monitors: [Any] = []
     private var timer: DispatchSourceTimer?
-
-    /// The recorded area in Core Graphics space (top-left origin), captured once at
-    /// start so the sampling queue never has to touch `NSScreen`.
-    private var contentFrameCG: CGRect = .zero
     private var contentPointSize: CGSize = .zero
 
-    /// Same active-time bookkeeping the elapsed clock uses: paused spans are excluded
-    /// so sidecar timestamps line up with the recorder's presentation timestamps,
-    /// which have `accumulatedPauseDuration` subtracted out.
-    private var segmentStartedAt: TimeInterval?
-    private var elapsedBeforeSegment: TimeInterval = 0
-
-    private let lock = NSLock()
     private let sampleQueue = DispatchQueue(label: "com.streamcap.cursor-track")
     private let sampleInterval: TimeInterval = 1.0 / 60.0
-
-    private(set) var isRunning = false
 
     /// Begins sampling. `contentFrame` is the recorded area in AppKit points.
     func start(contentFrame: CGRect) {
@@ -97,36 +83,24 @@ final class CursorTracker {
         // is top-left, measured from the *primary* display. Converting once here means
         // the 60 Hz sampler does no coordinate work and touches no main-actor state.
         let primaryHeight = NSScreen.screens.first?.frame.height ?? contentFrame.maxY
-        contentFrameCG = CGRect(
+        state.begin(contentFrameCG: CGRect(
             x: contentFrame.minX,
             y: primaryHeight - contentFrame.maxY,
             width: contentFrame.width,
             height: contentFrame.height
-        )
+        ))
         contentPointSize = contentFrame.size
-
-        lock.lock()
-        samples.removeAll()
-        clicks.removeAll()
-        lock.unlock()
-
-        elapsedBeforeSegment = 0
-        segmentStartedAt = ProcessInfo.processInfo.systemUptime
-        isRunning = true
 
         installMonitors()
         startTimer()
     }
 
     func pause() {
-        guard isRunning, let started = segmentStartedAt else { return }
-        elapsedBeforeSegment += ProcessInfo.processInfo.systemUptime - started
-        segmentStartedAt = nil
+        state.pause()
     }
 
     func resume() {
-        guard isRunning, segmentStartedAt == nil else { return }
-        segmentStartedAt = ProcessInfo.processInfo.systemUptime
+        state.resume()
     }
 
     /// Stops sampling and writes the sidecar next to `movieURL`.
@@ -136,23 +110,18 @@ final class CursorTracker {
     /// recording, so failures here are deliberately non-fatal.
     @discardableResult
     func finish(movieURL: URL) -> URL? {
-        let duration = currentTime()
+        let captured = state.end()
         stop()
 
-        lock.lock()
-        let capturedSamples = samples
-        let capturedClicks = clicks
-        lock.unlock()
-
-        guard capturedSamples.count > 1, duration > 0.1 else { return nil }
+        guard captured.samples.count > 1, captured.duration > 0.1 else { return nil }
 
         let file = CursorTrackFile(
             version: CursorTrackFile.currentVersion,
             contentWidth: Double(contentPointSize.width),
             contentHeight: Double(contentPointSize.height),
-            duration: duration,
-            samples: capturedSamples,
-            clicks: capturedClicks
+            duration: captured.duration,
+            samples: captured.samples,
+            clicks: captured.clicks
         )
         let url = CursorTrackFile.url(for: movieURL)
         do {
@@ -164,6 +133,7 @@ final class CursorTracker {
         }
     }
 
+    /// Stops sampling and discards whatever was captured.
     func stop() {
         timer?.cancel()
         timer = nil
@@ -171,53 +141,23 @@ final class CursorTracker {
             NSEvent.removeMonitor(monitor)
         }
         monitors.removeAll()
-        isRunning = false
-        segmentStartedAt = nil
+        _ = state.end()
     }
 
     // MARK: - Internals
 
-    private func currentTime() -> TimeInterval {
-        let active = segmentStartedAt.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
-        return elapsedBeforeSegment + active
-    }
-
     private func startTimer() {
         let timer = DispatchSource.makeTimerSource(queue: sampleQueue)
         timer.schedule(deadline: .now(), repeating: sampleInterval, leeway: .milliseconds(2))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            // `CGEvent(source:)?.location` is thread-safe and needs no permission, so
-            // the sampler stays entirely off the main thread. `NSEvent.mouseLocation`
-            // would drag 60 main-thread wakeups a second into a recording session.
+        // `CGEvent(source:)?.location` is thread-safe and needs no permission, and the
+        // state is lock-protected, so sampling never wakes the main thread — 60 times
+        // a second for the whole recording.
+        timer.setEventHandler { [state] in
             guard let location = CGEvent(source: nil)?.location else { return }
-            Task { @MainActor [weak self] in
-                self?.record(location: location)
-            }
+            state.recordSample(at: location)
         }
         timer.resume()
         self.timer = timer
-    }
-
-    private func record(location: CGPoint) {
-        // Paused: the clock is frozen, so a sample here would pile onto one timestamp.
-        guard isRunning, segmentStartedAt != nil else { return }
-        guard let point = normalize(location) else { return }
-        let sample = CursorTrackFile.Sample(t: currentTime(), x: point.x, y: point.y)
-        lock.lock()
-        samples.append(sample)
-        lock.unlock()
-    }
-
-    /// Converts a Core Graphics screen point into 0…1 within the recorded area.
-    /// Returns `nil` when the pointer is outside it — off-target movement should not
-    /// drag a zoom across the frame.
-    private func normalize(_ location: CGPoint) -> CGPoint? {
-        guard contentFrameCG.width > 1, contentFrameCG.height > 1 else { return nil }
-        let x = (location.x - contentFrameCG.minX) / contentFrameCG.width
-        let y = (location.y - contentFrameCG.minY) / contentFrameCG.height
-        guard x >= 0, x <= 1, y >= 0, y <= 1 else { return nil }
-        return CGPoint(x: x, y: y)
     }
 
     private func installMonitors() {
@@ -226,38 +166,108 @@ final class CursorTracker {
         ]
         // Global monitors observe *other* apps, which is exactly right: a click inside
         // StreamCap's own control panel is not part of the demonstration.
-        let monitor = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.record(click: event)
+        let monitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [state] event in
+            let kind: CursorTrackFile.Click.Kind
+            switch event.type {
+            case .leftMouseDown: kind = .left
+            case .rightMouseDown: kind = .right
+            case .scrollWheel: kind = .scroll
+            default: kind = .other
             }
-        })
+            guard let location = CGEvent(source: nil)?.location else { return }
+            state.recordClick(at: location, kind: kind)
+        }
         if let monitor {
             monitors.append(monitor)
         }
     }
+}
 
-    private func record(click event: NSEvent) {
-        guard isRunning, segmentStartedAt != nil else { return }
-        guard let location = CGEvent(source: nil)?.location,
-              let point = normalize(location)
-        else { return }
+/// Everything the sampler reads and writes, behind one lock, so the timer queue and
+/// the event monitor can both record without hopping to the main actor.
+private final class CursorTrackState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [CursorTrackFile.Sample] = []
+    private var clicks: [CursorTrackFile.Click] = []
+    /// The recorded area in Core Graphics space (top-left origin).
+    private var contentFrameCG: CGRect = .zero
+    /// Same active-time bookkeeping the elapsed clock uses: paused spans are excluded
+    /// so sidecar timestamps line up with the recorder's presentation timestamps,
+    /// which have `accumulatedPauseDuration` subtracted out.
+    private var segmentStartedAt: TimeInterval?
+    private var elapsedBeforeSegment: TimeInterval = 0
+    private var isRunning = false
 
-        let kind: CursorTrackFile.Click.Kind
-        switch event.type {
-        case .leftMouseDown: kind = .left
-        case .rightMouseDown: kind = .right
-        case .scrollWheel: kind = .scroll
-        default: kind = .other
-        }
-
-        let click = CursorTrackFile.Click(t: currentTime(), x: point.x, y: point.y, kind: kind)
+    func begin(contentFrameCG: CGRect) {
         lock.lock()
+        defer { lock.unlock() }
+        self.contentFrameCG = contentFrameCG
+        samples.removeAll()
+        clicks.removeAll()
+        elapsedBeforeSegment = 0
+        segmentStartedAt = ProcessInfo.processInfo.systemUptime
+        isRunning = true
+    }
+
+    func pause() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isRunning, let started = segmentStartedAt else { return }
+        elapsedBeforeSegment += ProcessInfo.processInfo.systemUptime - started
+        segmentStartedAt = nil
+    }
+
+    func resume() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isRunning, segmentStartedAt == nil else { return }
+        segmentStartedAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    /// Stops recording and hands back what was captured.
+    func end() -> (samples: [CursorTrackFile.Sample], clicks: [CursorTrackFile.Click], duration: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        let duration = currentTime()
+        isRunning = false
+        segmentStartedAt = nil
+        return (samples, clicks, duration)
+    }
+
+    func recordSample(at location: CGPoint) {
+        lock.lock()
+        defer { lock.unlock() }
+        // Paused: the clock is frozen, so a sample here would pile onto one timestamp.
+        guard isRunning, segmentStartedAt != nil, let point = normalize(location) else { return }
+        samples.append(CursorTrackFile.Sample(t: currentTime(), x: point.x, y: point.y))
+    }
+
+    func recordClick(at location: CGPoint, kind: CursorTrackFile.Click.Kind) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isRunning, segmentStartedAt != nil, let point = normalize(location) else { return }
+        let click = CursorTrackFile.Click(t: currentTime(), x: point.x, y: point.y, kind: kind)
         // Scroll wheels fire continuously; one zoom trigger per burst is plenty.
         if kind == .scroll, let last = clicks.last, last.kind == .scroll, click.t - last.t < 0.5 {
-            lock.unlock()
             return
         }
         clicks.append(click)
-        lock.unlock()
+    }
+
+    /// Must hold `lock`.
+    private func currentTime() -> TimeInterval {
+        let active = segmentStartedAt.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
+        return elapsedBeforeSegment + active
+    }
+
+    /// Converts a Core Graphics screen point into 0…1 within the recorded area.
+    /// Returns `nil` when the pointer is outside it — off-target movement should not
+    /// drag a zoom across the frame. Must hold `lock`.
+    private func normalize(_ location: CGPoint) -> CGPoint? {
+        guard contentFrameCG.width > 1, contentFrameCG.height > 1 else { return nil }
+        let x = (location.x - contentFrameCG.minX) / contentFrameCG.width
+        let y = (location.y - contentFrameCG.minY) / contentFrameCG.height
+        guard x >= 0, x <= 1, y >= 0, y <= 1 else { return nil }
+        return CGPoint(x: x, y: y)
     }
 }

@@ -1036,6 +1036,7 @@ final class AppState: ObservableObject {
             guard let self else { return }
             self.recordingState = .failed(message)
             self.stopTimer()
+            self.cursorTracker.stop()
             _ = await self.recorder.stop()
             self.showMainWindowIfHidden()
             self.restartPreflightMicMonitoring()
@@ -1059,7 +1060,13 @@ final class AppState: ObservableObject {
         refreshDiskCapacity()
         // Always finish the track, even when polish is off — the tracker may be
         // running from a session that started before the toggle changed.
-        let trackURL = url.flatMap { cursorTracker.finish(movieURL: $0) }
+        let trackURL: URL?
+        if let url {
+            trackURL = cursorTracker.finish(movieURL: url)
+        } else {
+            trackURL = nil
+            cursorTracker.stop()
+        }
 
         if let url {
             lastOutputURL = url

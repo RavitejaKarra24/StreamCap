@@ -36,6 +36,7 @@ final class AppState: ObservableObject {
     @Published var systemGain: Double = 1.0
     @Published var micGain: Double = 1.0
     @Published var capturesSystemAudio = true
+    @Published var capturesMicrophone = true
     @Published var reducesMicNoise = false
     /// On by default: without it, anything playing through the speakers is picked up
     /// again by the microphone and lands in the recording a second time, as an echo.
@@ -241,9 +242,8 @@ final class AppState: ObservableObject {
 
     var canStartRecording: Bool {
         permissions.screenGranted
-            && permissions.microphoneGranted
+            && (!capturesMicrophone || (permissions.microphoneGranted && selectedMic != nil))
             && hasCaptureTarget
-            && selectedMic != nil
             && (mode == .screenOnly || (
                 permissions.cameraGranted
                     && selectedCamera != nil
@@ -356,8 +356,8 @@ final class AppState: ObservableObject {
             }
             .store(in: &cancellables)
 
-        $selectedMicID
-            .removeDuplicates()
+        Publishers.CombineLatest($selectedMicID, $capturesMicrophone)
+            .removeDuplicates { $0 == $1 }
             .debounce(for: .milliseconds(150), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 self?.restartPreflightMicMonitoring()
@@ -424,6 +424,7 @@ final class AppState: ObservableObject {
         fps = preferences.int(.fps, default: fps)
         showsCursor = preferences.bool(.showsCursor, default: showsCursor)
         capturesSystemAudio = preferences.bool(.capturesSystemAudio, default: capturesSystemAudio)
+        capturesMicrophone = preferences.bool(.capturesMicrophone, default: capturesMicrophone)
         reducesMicNoise = preferences.bool(.reducesMicNoise, default: reducesMicNoise)
         cancelsEcho = preferences.bool(.cancelsEcho, default: cancelsEcho)
         polishEnabled = preferences.bool(.polishEnabled, default: polishEnabled)
@@ -486,6 +487,7 @@ final class AppState: ObservableObject {
         persist($fps) { $0.set($1, for: .fps) }
         persist($showsCursor) { $0.set($1, for: .showsCursor) }
         persist($capturesSystemAudio) { $0.set($1, for: .capturesSystemAudio) }
+        persist($capturesMicrophone) { $0.set($1, for: .capturesMicrophone) }
         persist($reducesMicNoise) { $0.set($1, for: .reducesMicNoise) }
         persist($cancelsEcho) { $0.set($1, for: .cancelsEcho) }
         persist($polishEnabled) { $0.set($1, for: .polishEnabled) }
@@ -859,11 +861,11 @@ final class AppState: ObservableObject {
             failRecordingStart("Screen & System Audio permission is required.")
             return
         }
-        guard permissions.microphoneGranted else {
+        guard !capturesMicrophone || permissions.microphoneGranted else {
             failRecordingStart("Microphone permission is required.")
             return
         }
-        guard selectedMic != nil else {
+        guard !capturesMicrophone || selectedMic != nil else {
             failRecordingStart("Select an available microphone.")
             return
         }
@@ -979,7 +981,7 @@ final class AppState: ObservableObject {
             showsCursor: showsCursor,
             systemGain: Float(systemGain),
             micGain: Float(micGain),
-            selectedMicID: selectedMicID,
+            selectedMicID: capturesMicrophone ? selectedMicID : nil,
             reducesMicNoise: reducesMicNoise,
             cancelsEcho: cancelsEcho,
             outputURL: url,
@@ -1001,9 +1003,10 @@ final class AppState: ObservableObject {
             startTimer()
             hideMainWindowIfRequested()
             let micLabel = recorder.activeMicName.isEmpty ? "mic" : recorder.activeMicName
-            statusMessage = capturesSystemAudio
-                ? "Recording… (system + \(micLabel))"
-                : "Recording… (\(micLabel))"
+            let audioSources = [capturesSystemAudio ? "system audio" : nil, capturesMicrophone ? micLabel : nil].compactMap { $0 }
+            statusMessage = audioSources.isEmpty
+                ? "Recording… (screen only)"
+                : "Recording… (\(audioSources.joined(separator: " + ")))"
         } catch {
             recordingState = .failed(error.localizedDescription)
             errorMessage = error.localizedDescription
@@ -1280,9 +1283,9 @@ final class AppState: ObservableObject {
 
     private func restartPreflightMicMonitoring(force: Bool = false) {
         guard !recordingState.isActive else { return }
-        guard permissions.microphoneGranted, selectedMic != nil else {
+        guard capturesMicrophone, permissions.microphoneGranted, selectedMic != nil else {
             telemetry.microphoneLevel = .silent
-            telemetry.microphoneHealth = .unavailable
+            telemetry.microphoneHealth = capturesMicrophone ? .unavailable : .inactive
             isPreflightMicRunning = false
             preflightMicMonitor.requestStop()
             return
@@ -1331,7 +1334,7 @@ final class AppState: ObservableObject {
         let publishMeter = shouldPublishMeter(at: now)
         switch source {
         case .preflightMicrophone:
-            guard !recordingState.isCapturing else { return }
+            guard capturesMicrophone, !recordingState.isCapturing else { return }
             updateMicrophoneLevel(sample, at: now, publishMeter: publishMeter)
         case .microphone:
             guard recordingState == .recording else { return }
@@ -1428,7 +1431,7 @@ final class AppState: ObservableObject {
         }
 
         let microphoneHealth: AudioSignalHealth
-        if recordingState == .paused || micGain <= 0.001 {
+        if !capturesMicrophone || recordingState == .paused || micGain <= 0.001 {
             microphoneHealth = .inactive
         } else if !permissions.microphoneGranted || selectedMic == nil || preflightMicError != nil {
             microphoneHealth = .unavailable

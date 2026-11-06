@@ -11,4 +11,4 @@ if ! xcrun --find swift >/dev/null 2>&1; then
 fi
 
 STREAMCAP_INSTALL=1 "$ROOT_DIR/scripts/build-app.sh" release
-open "$HOME/Applications/StreamCap.app"
+open "${STREAMCAP_INSTALL_DIR:-$HOME/Applications}/StreamCap.app"

@@ -322,7 +322,8 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             width: width,
             height: height,
             fps: config.fps,
-            codec: config.codec
+            codec: config.codec,
+            includesAudio: config.capturesSystemAudio || wantsMic
         )
 
         activeMicName = ""
@@ -371,7 +372,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         // Mic-only clock when system audio isn't driving the writer.
         if config.capturesSystemAudio {
             startAudioStallWatchdog()
-        } else {
+        } else if wantsMic {
             startMicOnlyTimer()
         }
 
@@ -565,78 +566,16 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         width: Int,
         height: Int,
         fps: Int,
-        codec: VideoCodecOption
+        codec: VideoCodecOption,
+        includesAudio: Bool
     ) throws {
-        try? FileManager.default.removeItem(at: url)
-        try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
+        let recording = try RecordingWriter(
+            url: url, width: width, height: height, fps: fps, codec: codec, includesAudio: includesAudio
         )
-
-        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        // Without periodic fragments the moov atom is only written at the end, so a crash
-        // or forced quit leaves an unplayable file. Fragments cap that loss at a few seconds.
-        writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
-        writer.shouldOptimizeForNetworkUse = true
-
-        let bitRate = Int(Double(width * height) * codec.bitsPerPixel)
-        var compression: [String: Any] = [
-            AVVideoAverageBitRateKey: bitRate,
-            AVVideoExpectedSourceFrameRateKey: fps,
-            AVVideoMaxKeyFrameIntervalKey: fps * 2,
-        ]
-        let codecType: AVVideoCodecType
-        switch codec {
-        case .h264:
-            codecType = .h264
-            compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
-        case .hevc:
-            codecType = .hevc
-            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main_AutoLevel as String
-        }
-
-        let videoSettings: [String: Any] = [
-            AVVideoCodecKey: codecType,
-            AVVideoWidthKey: width,
-            AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: compression,
-        ]
-        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
-        videoInput.expectsMediaDataInRealTime = true
-
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: videoInput,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-            ]
-        )
-
-        // Use AAC with explicit layout. AVAssetWriter drops the track if zero samples arrive.
-        let audioSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: audioSampleRate,
-            AVNumberOfChannelsKey: audioChannels,
-            AVEncoderBitRateKey: 192_000,
-        ]
-        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-        audioInput.expectsMediaDataInRealTime = true
-
-        guard writer.canAdd(videoInput), writer.canAdd(audioInput) else {
-            throw ScreenRecorderError.writerFailed("Inputs rejected by AVAssetWriter.")
-        }
-        writer.add(videoInput)
-        writer.add(audioInput)
-
-        guard writer.startWriting() else {
-            throw ScreenRecorderError.writerFailed(writer.error?.localizedDescription ?? "Unknown writer error")
-        }
-
-        self.writer = writer
-        self.videoInput = videoInput
-        self.audioInput = audioInput
-        self.pixelAdaptor = adaptor
+        writer = recording.writer
+        videoInput = recording.videoInput
+        audioInput = recording.audioInput
+        pixelAdaptor = recording.pixelAdaptor
     }
 
     private func mediaTicket(for sourceTime: CMTime) -> MediaTicket? {
@@ -686,6 +625,9 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
 
     private func appendVideo(sampleBuffer: CMSampleBuffer) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let rawStatus = attachments.first?[.status] as? Int,
+              SCFrameStatus(rawValue: rawStatus) == .complete,
               let pixelBuffer = sampleBuffer.imageBuffer
         else { return }
 
@@ -727,7 +669,14 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     private func reportWriterFailureIfNeeded(_ writer: AVAssetWriter) {
         guard writer.status == .failed, !didReportWriterFailure else { return }
         didReportWriterFailure = true
-        let message = writer.error?.localizedDescription ?? "The recording could not be written."
+        let message: String
+        if let error = writer.error as NSError? {
+            let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
+            let detail = underlying.map { "; \($0.domain) \($0.code)" } ?? ""
+            message = "\(error.localizedDescription) (\(error.domain) \(error.code)\(detail))"
+        } else {
+            message = "The recording could not be written."
+        }
         NSLog("StreamCap: writer failed mid-recording — %@", message)
         onWriterFailure?(message)
     }

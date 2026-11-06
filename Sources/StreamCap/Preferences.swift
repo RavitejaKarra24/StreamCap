@@ -13,6 +13,7 @@ struct Preferences {
         case countdownDuration
         case showsCursor
         case capturesSystemAudio
+        case capturesMicrophone
         case reducesMicNoise
         case cancelsEcho
         case systemGain

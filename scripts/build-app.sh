@@ -160,7 +160,7 @@ if [[ "$INSTALL" == "1" ]]; then
 
   echo ""
   echo "Installed and verified: $DEST"
-  echo "Signed by: $(/usr/bin/codesign -dv "$DEST" 2>&1 | /usr/bin/awk -F= '/^Authority=/ {print $2; found=1; exit} END {if (!found) print "ad-hoc"}')"
+  echo "Signed by: $(/usr/bin/codesign -dv --verbose=2 "$DEST" 2>&1 | /usr/bin/awk -F= '/^Authority=/ && !found {print $2; found=1} END {if (!found) print "ad-hoc"}')"
   echo "Open with:  open \"$DEST\""
   echo ""
   echo "Launch this installed copy so macOS can associate its permissions with the stable app identity."

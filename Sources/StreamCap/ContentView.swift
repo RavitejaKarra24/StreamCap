@@ -15,7 +15,7 @@ struct ContentView: View {
                         header
                         modePicker
                         if !app.permissions.screenGranted
-                            || !app.permissions.microphoneGranted
+                            || (app.capturesMicrophone && !app.permissions.microphoneGranted)
                             || (app.mode == .streaming && !app.permissions.cameraGranted)
                         {
                             permissionsCard
@@ -166,7 +166,8 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             sectionLabel("Permissions")
             ForEach(PermissionKind.allCases) { kind in
-                if kind == .camera && app.mode == .screenOnly {
+                if (kind == .camera && app.mode == .screenOnly)
+                    || (kind == .microphone && !app.capturesMicrophone) {
                     EmptyView()
                 } else {
                     PermissionRow(
@@ -292,12 +293,14 @@ struct ContentView: View {
                 }
             }
 
-            labeledPicker("Microphone", selection: Binding(
-                get: { app.selectedMicID ?? app.mics.first?.id ?? "" },
-                set: { app.chooseMicrophone($0) }
-            )) {
-                ForEach(app.mics) { mic in
-                    Text(mic.name).tag(mic.id)
+            if app.capturesMicrophone {
+                labeledPicker("Microphone", selection: Binding(
+                    get: { app.selectedMicID ?? app.mics.first?.id ?? "" },
+                    set: { app.chooseMicrophone($0) }
+                )) {
+                    ForEach(app.mics) { mic in
+                        Text(mic.name).tag(mic.id)
+                    }
                 }
             }
 
@@ -402,6 +405,7 @@ struct ContentView: View {
             systemGain: $app.systemGain,
             micGain: $app.micGain,
             capturesSystemAudio: $app.capturesSystemAudio,
+            capturesMicrophone: $app.capturesMicrophone,
             reducesMicNoise: $app.reducesMicNoise,
             cancelsEcho: $app.cancelsEcho,
             canToggleSystemAudio: !configurationLocked,
@@ -690,7 +694,8 @@ struct ContentView: View {
                     storageState: storagePreflightState,
                     isPaused: app.recordingState == .paused,
                     isRecording: app.recordingState == .recording,
-                    capturesSystemAudio: app.capturesSystemAudio
+                    capturesSystemAudio: app.capturesSystemAudio,
+                    capturesMicrophone: app.capturesMicrophone
                 )
             }
 
@@ -700,13 +705,15 @@ struct ContentView: View {
                 detail: screenPreflightDetail,
                 state: screenPreflightState
             )
-            LiveMicrophonePreflightRow(
-                telemetry: app.telemetry,
-                microphoneGranted: app.permissions.microphoneGranted,
-                microphoneName: app.selectedMic?.name,
-                preflightError: app.preflightMicError,
-                isPaused: app.recordingState == .paused
-            )
+            if app.capturesMicrophone {
+                LiveMicrophonePreflightRow(
+                    telemetry: app.telemetry,
+                    microphoneGranted: app.permissions.microphoneGranted,
+                    microphoneName: app.selectedMic?.name,
+                    preflightError: app.preflightMicError,
+                    isPaused: app.recordingState == .paused
+                )
+            }
             if app.mode == .streaming {
                 PreflightRow(
                     icon: "video.fill",
@@ -1379,6 +1386,7 @@ private struct RecordingAudioCard: View {
     @Binding var systemGain: Double
     @Binding var micGain: Double
     @Binding var capturesSystemAudio: Bool
+    @Binding var capturesMicrophone: Bool
     @Binding var reducesMicNoise: Bool
     @Binding var cancelsEcho: Bool
     let canToggleSystemAudio: Bool
@@ -1411,8 +1419,8 @@ private struct RecordingAudioCard: View {
                 level: telemetry.microphoneLevel,
                 health: telemetry.microphoneHealth,
                 tint: .pink,
-                enabled: .constant(true),
-                canToggleEnabled: true,
+                enabled: $capturesMicrophone,
+                canToggleEnabled: !configurationLocked,
                 isPaused: isPaused
             )
 
@@ -1421,7 +1429,7 @@ private struct RecordingAudioCard: View {
                     .foregroundStyle(.white.opacity(0.85))
                     // Changing this mid-recording would make the suppressor relearn the
                     // room and audibly duck the first fifth of a second.
-                    .disabled(configurationLocked)
+                    .disabled(configurationLocked || !capturesMicrophone)
                 Text("Removes steady noise like fans, hiss, and room tone from your voice. Keyboard clicks share their sound with speech and are not removed.")
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.4))
@@ -1434,7 +1442,7 @@ private struct RecordingAudioCard: View {
                     .foregroundStyle(.white.opacity(0.85))
                     // The canceller has to learn the room's echo path, and it needs the
                     // system-audio tap opened at start; neither can be arranged midway.
-                    .disabled(configurationLocked)
+                    .disabled(configurationLocked || !capturesMicrophone)
                 Text("Keeps what your speakers are playing from being recorded a second time through the microphone. Turn it off if you always wear headphones.")
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.4))
@@ -1463,6 +1471,7 @@ private struct LivePreflightSummary: View {
     let isPaused: Bool
     let isRecording: Bool
     let capturesSystemAudio: Bool
+    let capturesMicrophone: Bool
 
     var body: some View {
         Label(title, systemImage: icon)
@@ -1478,11 +1487,14 @@ private struct LivePreflightSummary: View {
             return "Audio clipping"
         }
         if isPaused { return "Paused" }
-        if storageState == .checking || telemetry.microphoneHealth == .listening {
+        if storageState == .checking || (capturesMicrophone && telemetry.microphoneHealth == .listening) {
             return "Checking…"
         }
         if !canStartRecording { return "Setup needed" }
         if storageState == .warning { return "Low storage" }
+        if !capturesMicrophone {
+            return isRecording && capturesSystemAudio && telemetry.systemAudioHealth == .silent ? "Check audio" : "Ready"
+        }
         if telemetry.microphoneHealth == .inactive { return "Mic muted" }
         if telemetry.microphoneHealth == .silent || telemetry.microphoneHealth == .unavailable {
             return "Check audio"
@@ -1581,19 +1593,17 @@ private struct GainSlider: View {
                 Text(percentLabel)
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.55))
-                if title == "System audio" {
-                    Toggle("", isOn: $enabled)
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .scaleEffect(0.8)
-                        .disabled(!canToggleEnabled)
-                        .accessibilityLabel("Capture system audio")
-                }
+                Toggle("", isOn: $enabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .scaleEffect(0.8)
+                    .disabled(!canToggleEnabled)
+                    .accessibilityLabel("Capture \(title.lowercased())")
             }
             Slider(value: $value, in: 0...1.5, step: 0.01)
                 .tint(tint)
-                .disabled(title == "System audio" && !enabled)
-                .opacity(title == "System audio" && !enabled ? 0.4 : 1)
+                .disabled(!enabled)
+                .opacity(!enabled ? 0.4 : 1)
                 .accessibilityLabel("\(title) gain")
                 .accessibilityValue(percentLabel)
             AudioMeter(level: level, isEnabled: meterEnabled)
@@ -1605,13 +1615,13 @@ private struct GainSlider: View {
     }
 
     private var percentLabel: String {
-        if title == "System audio" && !enabled { return "Off" }
+        if !enabled { return "Off" }
         return "\(Int((value * 100).rounded()))%"
     }
 
     private var healthLabel: String {
         if isPaused { return "Paused" }
-        if title == "System audio", !enabled { return "Off" }
+        if !enabled { return "Off" }
         switch health {
         case .inactive: return title == "System audio" ? "During recording" : "Muted"
         case .listening: return "Listening"
@@ -1623,6 +1633,7 @@ private struct GainSlider: View {
     }
 
     private var healthColor: Color {
+        if !enabled { return .secondary }
         if isPaused { return .orange }
         switch health {
         case .healthy: return .green

@@ -42,7 +42,7 @@ That's it. From now on, you open StreamCap by double-clicking it like anything e
 The first time you record, macOS asks for permission. Click **Allow** on each prompt, or use the **Permissions** section inside StreamCap, which shows what's still needed and has an **Allow** button for each.
 
 - **Screen & System Audio Recording** — required. Captures your display and your Mac's sound.
-- **Microphone** — required to record your voice.
+- **Microphone** — only needed when **Capture microphone** is on.
 - **Camera** — only needed if you use the camera tile.
 
 If you approve a permission while StreamCap is open, quit and reopen it so the change takes effect.
@@ -57,7 +57,7 @@ If you approve a permission while StreamCap is open, quit and reopen it so the c
 
    Then choose your **Microphone** and, in Stream + Cam, your **Camera**.
 4. Check the **Preflight** section: speak normally and confirm the meter moves. This catches a muted or wrong microphone before you record instead of after.
-5. Set your **system** and **mic** levels in the audio mix. Set either to 0 to mute it. You can change these while recording.
+5. Set your **system** and **mic** levels in the audio mix. For a silent screen recording, turn both **Capture system audio** and **Capture microphone** off. This records video only, without opening the microphone or requiring microphone permission. Set a source to 0 to mute it while keeping it available for live gain changes. Audio capture switches are locked during recording.
 6. In **Stream + Cam**, drag the floating camera tile wherever you want it on screen. Only the clean tile is recorded — no window edges, and none of StreamCap's own controls appear in the video.
 7. Click **Start Screen Recording** (or **Start Stream Recording**). A countdown runs, then recording begins.
 8. Use **Pause** / **Resume** any time, and click **Stop** when you're done.
@@ -156,7 +156,9 @@ cd StreamCap
 ./install.sh
 ```
 
-`install.sh` builds a release bundle, signs it with a stable per-machine identity, verifies it, installs it to `~/Applications/StreamCap.app`, and opens it. It never uses `sudo` and never changes Gatekeeper settings globally.
+`install.sh` builds a release bundle, signs it with a stable per-machine identity, verifies it, installs it to `~/Applications/StreamCap.app`, and opens it. Set `STREAMCAP_INSTALL_DIR` to install and launch from a different directory. It never uses `sudo` and never changes Gatekeeper settings globally.
+
+`scripts/install.sh` is only a backward-compatible wrapper that forwards to the root `install.sh`; it does not contain a separate installer. Use `./install.sh` for new commands.
 
 A locally built app is never quarantined, so you will not see the security prompt that the [Install and use](#install-and-use) section describes. To see what users see, download the zip from GitHub.
 

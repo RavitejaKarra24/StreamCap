@@ -270,15 +270,7 @@ struct ContentView: View {
                             Text(window.displayName).tag(window.id)
                         }
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.white.opacity(0.06))
-                    )
+                    .menuFieldStyle()
                     if app.windows.isEmpty {
                         Text("No shareable windows found. Open the app you want to record, then tap Refresh.")
                             .font(.system(size: 11))
@@ -374,15 +366,7 @@ struct ContentView: View {
                         Label(layout.rawValue, systemImage: layout.symbolName).tag(layout)
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white.opacity(0.06))
-                )
+                .menuFieldStyle()
             }
 
             Toggle("Mirror camera", isOn: $app.mirrorCamera)
@@ -408,7 +392,6 @@ struct ContentView: View {
             capturesMicrophone: $app.capturesMicrophone,
             reducesMicNoise: $app.reducesMicNoise,
             cancelsEcho: $app.cancelsEcho,
-            canToggleSystemAudio: !configurationLocked,
             configurationLocked: configurationLocked,
             isPaused: app.recordingState == .paused
         )
@@ -555,25 +538,15 @@ struct ContentView: View {
                         Text(qualityLabel(quality)).tag(quality)
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white.opacity(0.06))
-                )
+                .menuFieldStyle()
                 Text(qualityFootnote)
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.4))
                 // Warn on the *output* size rather than the preset name: 2160p is just
                 // as expensive as Native, and Native on a small display is not.
                 if let size = app.targetPixelSize,
-                   max(
-                       app.captureQuality.outputSize(nativeWidth: size.width, nativeHeight: size.height).width,
-                       app.captureQuality.outputSize(nativeWidth: size.width, nativeHeight: size.height).height
-                   ) > 1_920
+                   case let out = app.captureQuality.outputSize(nativeWidth: size.width, nativeHeight: size.height),
+                   max(out.width, out.height) > 1_920
                 {
                     Label("Recording above 1080p uses substantially more CPU and power.", systemImage: "bolt.trianglebadge.exclamationmark")
                         .font(.system(size: 10, weight: .medium))
@@ -973,10 +946,7 @@ struct ContentView: View {
     }
 
     private func sectionLabel(_ text: String) -> some View {
-        Text(text.uppercased())
-            .font(.system(size: 10, weight: .bold, design: .rounded))
-            .tracking(1.1)
-            .foregroundStyle(.white.opacity(0.4))
+        SectionLabel(text: text)
     }
 
     private func labeledPicker<SelectionValue: Hashable, Content: View>(
@@ -989,15 +959,7 @@ struct ContentView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white.opacity(0.7))
             Picker(title, selection: selection, content: content)
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white.opacity(0.06))
-                )
+                .menuFieldStyle()
         }
     }
 
@@ -1041,6 +1003,18 @@ struct ContentView: View {
     }
 }
 
+/// The small all-caps heading at the top of each card.
+private struct SectionLabel: View {
+    let text: String
+
+    var body: some View {
+        Text(text.uppercased())
+            .font(.system(size: 10, weight: .bold, design: .rounded))
+            .tracking(1.1)
+            .foregroundStyle(.white.opacity(0.4))
+    }
+}
+
 private struct RecordingsCard: View {
     @ObservedObject var library: RecordingLibrary
     let directory: URL
@@ -1052,10 +1026,7 @@ private struct RecordingsCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("RECENT RECORDINGS")
-                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                    .tracking(1.1)
-                    .foregroundStyle(.white.opacity(0.4))
+                SectionLabel(text: "Recent recordings")
                 Spacer()
                 Button("Refresh") {
                     library.refresh(in: directory)
@@ -1389,16 +1360,12 @@ private struct RecordingAudioCard: View {
     @Binding var capturesMicrophone: Bool
     @Binding var reducesMicNoise: Bool
     @Binding var cancelsEcho: Bool
-    let canToggleSystemAudio: Bool
     let configurationLocked: Bool
     let isPaused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("AUDIO MIX")
-                .font(.system(size: 10, weight: .bold, design: .rounded))
-                .tracking(1.1)
-                .foregroundStyle(.white.opacity(0.4))
+            SectionLabel(text: "Audio mix")
 
             GainSlider(
                 title: "System audio",
@@ -1408,7 +1375,7 @@ private struct RecordingAudioCard: View {
                 health: telemetry.systemAudioHealth,
                 tint: .cyan,
                 enabled: $capturesSystemAudio,
-                canToggleEnabled: canToggleSystemAudio,
+                canToggleEnabled: !configurationLocked,
                 isPaused: isPaused
             )
 
@@ -1473,55 +1440,72 @@ private struct LivePreflightSummary: View {
     let capturesSystemAudio: Bool
     let capturesMicrophone: Bool
 
-    var body: some View {
-        Label(title, systemImage: icon)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(color)
+    private enum Status {
+        case ready, paused, checking, setupNeeded, lowStorage, micMuted, checkAudio, clipping
+
+        var title: String {
+            switch self {
+            case .ready: return "Ready"
+            case .paused: return "Paused"
+            case .checking: return "Checking…"
+            case .setupNeeded: return "Setup needed"
+            case .lowStorage: return "Low storage"
+            case .micMuted: return "Mic muted"
+            case .checkAudio: return "Check audio"
+            case .clipping: return "Audio clipping"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .ready: return "checkmark.circle.fill"
+            case .paused: return "pause.circle.fill"
+            case .checking: return "ellipsis.circle.fill"
+            default: return "exclamationmark.triangle.fill"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .ready: return .green
+            case .checking: return .cyan
+            case .clipping: return .red
+            default: return .orange
+            }
+        }
     }
 
-    private var title: String {
+    var body: some View {
+        let status = status
+        Label(status.title, systemImage: status.icon)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(status.color)
+    }
+
+    private var status: Status {
         if telemetry.mixedAudioIsClipping
             || telemetry.microphoneHealth == .clipping
             || telemetry.systemAudioHealth == .clipping
         {
-            return "Audio clipping"
+            return .clipping
         }
-        if isPaused { return "Paused" }
+        if isPaused { return .paused }
         if storageState == .checking || (capturesMicrophone && telemetry.microphoneHealth == .listening) {
-            return "Checking…"
+            return .checking
         }
-        if !canStartRecording { return "Setup needed" }
-        if storageState == .warning { return "Low storage" }
+        if !canStartRecording { return .setupNeeded }
+        if storageState == .warning { return .lowStorage }
         if !capturesMicrophone {
-            return isRecording && capturesSystemAudio && telemetry.systemAudioHealth == .silent ? "Check audio" : "Ready"
+            return isRecording && capturesSystemAudio && telemetry.systemAudioHealth == .silent ? .checkAudio : .ready
         }
-        if telemetry.microphoneHealth == .inactive { return "Mic muted" }
+        if telemetry.microphoneHealth == .inactive { return .micMuted }
         if telemetry.microphoneHealth == .silent || telemetry.microphoneHealth == .unavailable {
-            return "Check audio"
+            return .checkAudio
         }
         if isRecording, capturesSystemAudio, telemetry.systemAudioHealth == .silent {
-            return "Check audio"
+            return .checkAudio
         }
-        return "Ready"
-    }
-
-    private var icon: String {
-        switch title {
-        case "Ready": return "checkmark.circle.fill"
-        case "Paused": return "pause.circle.fill"
-        case "Checking…": return "ellipsis.circle.fill"
-        default: return "exclamationmark.triangle.fill"
-        }
-    }
-
-    private var color: Color {
-        switch title {
-        case "Ready": return .green
-        case "Paused": return .orange
-        case "Checking…": return .cyan
-        case "Audio clipping": return .red
-        default: return .orange
-        }
+        return .ready
     }
 }
 
@@ -1711,6 +1695,20 @@ private struct GhostButtonStyle: ButtonStyle {
 }
 
 private extension View {
+    /// The filled field every menu picker in the panel sits in.
+    func menuFieldStyle() -> some View {
+        self
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.white.opacity(0.06))
+            )
+    }
+
     func cardStyle() -> some View {
         self
             .padding(14)

@@ -250,7 +250,7 @@ final class PostRendererTests: XCTestCase {
                 codec: .h264,
                 progress: { _ in }
             )
-            return try greenChannelFrames(destination)
+            return try await greenChannelFrames(destination)
         }
 
         let sharp = try await render(blur: false)
@@ -265,11 +265,12 @@ final class PostRendererTests: XCTestCase {
     }
 
     /// The green byte of every pixel of every decoded frame.
-    private func greenChannelFrames(_ url: URL) throws -> [[UInt8]] {
+    private func greenChannelFrames(_ url: URL) async throws -> [[UInt8]] {
         let asset = AVURLAsset(url: url)
         let reader = try AVAssetReader(asset: asset)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
         let output = AVAssetReaderTrackOutput(
-            track: try XCTUnwrap(asset.tracks(withMediaType: .video).first),
+            track: try XCTUnwrap(tracks.first),
             outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         )
         reader.add(output)

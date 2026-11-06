@@ -29,13 +29,9 @@ final class CameraManager: NSObject, ObservableObject, @unchecked Sendable {
 
     private let frameLock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
+    /// Last ratio seen off the main actor, so `aspectRatio` is only republished when
+    /// it actually changes. Guarded by `frameLock`.
     private var lockedAspect: CGFloat = 16.0 / 9.0
-
-    /// Thread-safe aspect for overlay/compositor.
-    nonisolated var currentAspectRatio: CGFloat {
-        frameLock.lock(); defer { frameLock.unlock() }
-        return lockedAspect
-    }
 
     /// `preferred` is the camera the user chose, which may currently be unplugged —
     /// it wins whenever it is back, without the caller having to re-select it.

@@ -1075,15 +1075,15 @@ enum DisplayEnumerator {
     static func loadDisplays() async throws -> [DisplayChoice] {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         return content.displays.enumerated().map { index, display in
-            let name = matchingScreen(for: display)?.localizedName ?? "Display \(index + 1)"
-            let pixels = nativePixelSize(for: display)
+            let screen = matchingScreen(for: display)
+            let pixels = nativePixelSize(for: display, screen: screen)
             return DisplayChoice(
                 id: display.displayID,
-                name: name,
+                name: screen?.localizedName ?? "Display \(index + 1)",
                 width: pixels.width,
                 height: pixels.height,
                 scDisplay: display,
-                appKitFrame: matchingScreen(for: display)?.frame
+                appKitFrame: screen?.frame
                     ?? CoordinateSpace.appKitFrame(fromCoreGraphics: display.frame)
             )
         }
@@ -1091,11 +1091,15 @@ enum DisplayEnumerator {
 
     /// Best-effort native pixel dimensions (handles Retina / scaled modes).
     static func nativePixelSize(for display: SCDisplay) -> (width: Int, height: Int) {
+        nativePixelSize(for: display, screen: matchingScreen(for: display))
+    }
+
+    private static func nativePixelSize(for display: SCDisplay, screen: NSScreen?) -> (width: Int, height: Int) {
         let scW = max(display.width, 2)
         let scH = max(display.height, 2)
 
         // Prefer NSScreen backing-scale × point frame when it reports a larger pixel grid.
-        if let screen = matchingScreen(for: display) {
+        if let screen {
             let scale = screen.backingScaleFactor
             let scaledW = Int((display.frame.width * scale).rounded())
             let scaledH = Int((display.frame.height * scale).rounded())
@@ -1111,7 +1115,7 @@ enum DisplayEnumerator {
         // Fallback: if frame points look like a half-res report, try ×2.
         let pointW = max(Int(display.frame.width.rounded()), 1)
         let pointH = max(Int(display.frame.height.rounded()), 1)
-        if scW == pointW, scH == pointH, let screen = matchingScreen(for: display) {
+        if scW == pointW, scH == pointH, let screen {
             let scale = max(screen.backingScaleFactor, 1)
             return (
                 max(Int((CGFloat(scW) * scale).rounded()), 2),
@@ -1122,9 +1126,7 @@ enum DisplayEnumerator {
     }
 
     static func matchingScreen(for display: SCDisplay) -> NSScreen? {
-        NSScreen.screens.first(where: {
-            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID
-        })
+        NSScreen.screens.first { $0.displayID == display.displayID }
     }
 
     /// Backing scale of the display a **Core Graphics** rect sits on.

@@ -6,13 +6,15 @@ import QuartzCore
 /// paint a square "glass"/shadow plate behind the circle.
 @MainActor
 final class CameraOverlayController: ObservableObject {
-    @Published var isVisible = false
-    @Published var shape: CameraShape = .circle
-    @Published var tileSize: CGFloat = 220
-    @Published var mirror = true
+    /// The only state the control panel observes. The tile's look lives in plain
+    /// properties so adjusting it does not re-render the whole panel.
+    @Published private(set) var isVisible = false
+    private var shape: CameraShape = .circle
+    private var tileSize: CGFloat = 220
+    private var mirror = true
     /// Camera width/height ratio used for Rectangle shape.
-    @Published var aspectRatio: CGFloat = 16.0 / 9.0
-    @Published var layout: CameraLayout = .floating
+    private var aspectRatio: CGFloat = 16.0 / 9.0
+    private var layout: CameraLayout = .floating
     /// The recorded area in AppKit points, used to place a pinned tile. `nil` when no
     /// target is resolved yet, in which case a pinned layout falls back to floating.
     private var contentFrame: CGRect?
@@ -62,24 +64,25 @@ final class CameraOverlayController: ObservableObject {
         isVisible = false
     }
 
+    /// Sets the tile's look. Takes effect on the next `show()` or `sync()`.
+    /// `aspectRatio` is passed in rather than read from the camera manager because
+    /// Combine delivers it before the manager's stored value changes.
+    func configure(shape: CameraShape, tileSize: CGFloat, mirror: Bool, aspectRatio: CGFloat) {
+        self.shape = shape
+        self.tileSize = tileSize
+        self.mirror = mirror
+        if aspectRatio > 0.1 {
+            self.aspectRatio = aspectRatio
+        }
+    }
+
+    /// Re-applies the look to a tile that is already on screen.
     func sync() {
         guard isVisible else { return }
-        if let cameraManager, cameraManager.aspectRatio > 0.1 {
-            aspectRatio = cameraManager.aspectRatio
-        }
         applyChrome()
         if let cameraManager {
             panel?.bind(session: cameraManager.session)
         }
-    }
-
-    var overlayWindowNumber: Int? {
-        panel?.windowNumber
-    }
-
-    /// Current tile geometry in the panel's screen coordinate space (AppKit points, bottom-left origin).
-    var tileFrameInScreenPoints: CGRect? {
-        panel?.frame ?? geometry.currentFrame
     }
 
     /// Thread-safe snapshot for the recorder's video callback. `contentFrame` is the
@@ -180,11 +183,6 @@ final class TileGeometryBox: @unchecked Sendable {
         lock.unlock()
     }
 
-    var currentFrame: CGRect {
-        lock.lock(); defer { lock.unlock() }
-        return frame
-    }
-
     func layout(contentFrame: CGRect) -> FrameCompositor.TileLayout {
         lock.lock()
         let f = frame
@@ -262,7 +260,7 @@ final class CameraTilePanel: NSPanel {
         rootView.addSubview(previewHost)
 
         borderLayer.fillColor = NSColor.clear.cgColor
-        borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.55).cgColor
+        borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.6).cgColor
         borderLayer.lineWidth = 2.5
         borderLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
         rootView.layer?.addSublayer(borderLayer)
@@ -301,16 +299,7 @@ final class CameraTilePanel: NSPanel {
 
         let frame = NSRect(origin: self.frame.origin, size: size)
         setFrame(frame, display: true)
-
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = false
-        contentView?.wantsLayer = true
-        contentView?.layer?.backgroundColor = NSColor.clear.cgColor
-        contentView?.layer?.isOpaque = false
-
         layoutTile()
-        invalidateShadow()
     }
 
     private func layoutTile() {
@@ -340,9 +329,6 @@ final class CameraTilePanel: NSPanel {
 
         borderLayer.frame = bounds
         borderLayer.path = shapePath(in: bounds.insetBy(dx: 1.25, dy: 1.25))
-        borderLayer.fillColor = NSColor.clear.cgColor
-        borderLayer.strokeColor = NSColor.white.withAlphaComponent(0.6).cgColor
-        borderLayer.lineWidth = 2.5
 
         let handleWidth: CGFloat = 34
         let handleHeight: CGFloat = 3

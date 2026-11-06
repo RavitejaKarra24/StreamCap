@@ -17,7 +17,6 @@ final class AppState: ObservableObject {
     let recordings = RecordingLibrary()
     @Published private(set) var preflightMicError: String?
     @Published private(set) var availableDiskBytes: Int64?
-    @Published private(set) var hotKeysActive = false
     @Published private(set) var hotKeyBindings: [GlobalHotKeyCenter.Action: HotKeyBinding] = [:]
     /// Only the shortcuts the OS actually granted. A combination another app owns is
     /// in `hotKeyBindings` but missing here.
@@ -95,12 +94,12 @@ final class AppState: ObservableObject {
     private let recorder = ScreenRecorder()
     private let preferences = Preferences()
     private lazy var preflightMicMonitor = PreflightMicMonitor(
-        onLevel: { sample in
+        onLevel: { [weak self] sample in
             Task { @MainActor [weak self] in
                 self?.receiveAudioLevel(.preflightMicrophone, sample: sample)
             }
         },
-        onError: { error in
+        onError: { [weak self] error in
             Task { @MainActor [weak self] in
                 self?.preflightMicError = error.localizedDescription
                 self?.telemetry.microphoneHealth = .unavailable
@@ -234,10 +233,7 @@ final class AppState: ObservableObject {
 
     var diskSpaceLabel: String {
         guard let availableDiskBytes else { return "Checking available space…" }
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useGB, .useMB]
-        formatter.countStyle = .file
-        return "\(formatter.string(fromByteCount: availableDiskBytes)) available"
+        return "\(ByteCountFormatter.diskSpace.string(fromByteCount: availableDiskBytes)) available"
     }
 
     var canStartRecording: Bool {
@@ -330,12 +326,7 @@ final class AppState: ObservableObject {
             .sink { [weak self] shapeSizeMirror, aspect in
                 guard let self else { return }
                 let (shape, size, mirror) = shapeSizeMirror
-                self.overlay.shape = shape
-                self.overlay.tileSize = CGFloat(size)
-                self.overlay.mirror = mirror
-                if aspect > 0.1 {
-                    self.overlay.aspectRatio = aspect
-                }
+                self.overlay.configure(shape: shape, tileSize: CGFloat(size), mirror: mirror, aspectRatio: aspect)
                 self.overlay.sync()
             }
             .store(in: &cancellables)
@@ -659,6 +650,17 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Brings the tile's look and placement up to date with the current settings.
+    private func prepareOverlay() {
+        overlay.configure(
+            shape: cameraShape,
+            tileSize: CGFloat(tileSize),
+            mirror: mirrorCamera,
+            aspectRatio: cameraManager.aspectRatio
+        )
+        overlay.applyLayout(cameraLayout, contentFrame: targetAppKitFrame)
+    }
+
     func handleModeChange(_ mode: CaptureMode) {
         switch mode {
         case .screenOnly:
@@ -666,13 +668,7 @@ final class AppState: ObservableObject {
             cameraManager.stop()
         case .streaming:
             cameraManager.refreshDevices()
-            overlay.shape = cameraShape
-            overlay.tileSize = CGFloat(tileSize)
-            overlay.mirror = mirrorCamera
-            if cameraManager.aspectRatio > 0.1 {
-                overlay.aspectRatio = cameraManager.aspectRatio
-            }
-            overlay.applyLayout(cameraLayout, contentFrame: targetAppKitFrame)
+            prepareOverlay()
             if permissions.cameraGranted {
                 cameraManager.start()
                 overlay.show()
@@ -692,14 +688,13 @@ final class AppState: ObservableObject {
     // MARK: - Global shortcuts
 
     private func installGlobalHotKeys() {
-        let registered = GlobalHotKeyCenter.shared.register(bindings: hotKeyBindings) { [weak self] action in
+        GlobalHotKeyCenter.shared.register(bindings: hotKeyBindings) { [weak self] action in
             guard let self else { return }
             switch action {
             case .toggleRecording: self.toggleRecording()
             case .togglePause: self.togglePause()
             }
         }
-        hotKeysActive = registered
         activeHotKeys = GlobalHotKeyCenter.shared.activeBindings
     }
 
@@ -912,10 +907,7 @@ final class AppState: ObservableObject {
         }
 
         guard hasEnoughDiskSpace else {
-            let formatter = ByteCountFormatter()
-            formatter.allowedUnits = [.useGB, .useMB]
-            formatter.countStyle = .file
-            let required = formatter.string(fromByteCount: minimumRequiredDiskBytes)
+            let required = ByteCountFormatter.diskSpace.string(fromByteCount: minimumRequiredDiskBytes)
             failRecordingStart("At least \(required) of free disk space is required for this quality.")
             return
         }
@@ -933,13 +925,7 @@ final class AppState: ObservableObject {
                 return
             }
             cameraManager.start()
-            overlay.shape = cameraShape
-            overlay.tileSize = CGFloat(tileSize)
-            overlay.mirror = mirrorCamera
-            if cameraManager.aspectRatio > 0.1 {
-                overlay.aspectRatio = cameraManager.aspectRatio
-            }
-            overlay.applyLayout(cameraLayout, contentFrame: targetAppKitFrame)
+            prepareOverlay()
             overlay.show()
             // Give the camera a moment to produce a first frame before recording.
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -949,9 +935,7 @@ final class AppState: ObservableObject {
         isPreflightMicRunning = false
         resetAudioHealthTracking()
 
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let filename = "StreamCap_\(formatter.string(from: Date())).mp4"
+        let filename = "StreamCap_\(DateFormatter.recordingFilename.string(from: Date())).mp4"
         let url = outputDirectory.appendingPathComponent(filename)
 
         // Exclude ALL StreamCap windows from the display capture — the camera tile is
@@ -1111,7 +1095,7 @@ final class AppState: ObservableObject {
                 track: CursorTrackFile.load(for: source),
                 settings: settings,
                 codec: videoCodec,
-                progress: { value in
+                progress: { [weak self] value in
                     Task { @MainActor [weak self] in
                         self?.renderProgress = value
                     }
@@ -1148,7 +1132,7 @@ final class AppState: ObservableObject {
             let frames = try await GIFExporter.export(
                 source: source,
                 destination: destination,
-                progress: { value in
+                progress: { [weak self] value in
                     Task { @MainActor [weak self] in
                         self?.renderProgress = value
                     }
@@ -1256,7 +1240,7 @@ final class AppState: ObservableObject {
         timer?.invalidate()
         // The displayed time has second precision; updating once per second avoids
         // relaying out the dock four times as often for no visible benefit.
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.updateElapsedTime()
             }
@@ -1385,7 +1369,7 @@ final class AppState: ObservableObject {
 
     private func startMeterTimer() {
         meterTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.5, repeats: true) { _ in
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let now = Date()
@@ -1411,10 +1395,7 @@ final class AppState: ObservableObject {
               available < lowDiskAbortBytes
         else { return }
 
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useGB, .useMB]
-        formatter.countStyle = .file
-        errorMessage = "Stopped recording — only \(formatter.string(fromByteCount: available)) of disk space is left."
+        errorMessage = "Stopped recording — only \(ByteCountFormatter.diskSpace.string(fromByteCount: available)) of disk space is left."
         Task { [weak self] in
             await self?.stopRecording(statusOverride: "Recording stopped to protect the file — disk almost full.")
         }
@@ -1521,4 +1502,22 @@ final class AppState: ObservableObject {
         }
         lastDiskRefreshAt = Date()
     }
+}
+
+private extension ByteCountFormatter {
+    /// Free-space figures: GB or MB, counted the way Finder does.
+    static let diskSpace: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useGB, .useMB]
+        formatter.countStyle = .file
+        return formatter
+    }()
+}
+
+private extension DateFormatter {
+    static let recordingFilename: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        return formatter
+    }()
 }

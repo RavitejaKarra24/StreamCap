@@ -35,12 +35,8 @@ final class PermissionMonitor: ObservableObject {
     @Published private(set) var cameraGranted = false
     @Published private(set) var microphoneGranted = false
 
-    var allGranted: Bool {
-        screenGranted && cameraGranted && microphoneGranted
-    }
-
     func refresh() async {
-        screenGranted = await Self.checkScreenPermission()
+        screenGranted = await Self.screenCaptureAllowed()
         cameraGranted = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
         microphoneGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
@@ -48,7 +44,7 @@ final class PermissionMonitor: ObservableObject {
     func request(_ kind: PermissionKind) async {
         switch kind {
         case .screen:
-            screenGranted = await Self.requestScreenPermission()
+            screenGranted = await Self.screenCaptureAllowed()
         case .camera:
             cameraGranted = await AVCaptureDevice.requestAccess(for: .video)
         case .microphone:
@@ -71,18 +67,10 @@ final class PermissionMonitor: ObservableObject {
         }
     }
 
-    private static func checkScreenPermission() async -> Bool {
-        do {
-            // Sharing content succeeds only when screen recording is allowed.
-            _ = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            return true
-        } catch {
-            return false
-        }
-    }
-
-    private static func requestScreenPermission() async -> Bool {
-        // First access triggers the system prompt on macOS.
+    /// Listing shareable content succeeds only when screen recording is allowed, and
+    /// the first attempt is what shows the system prompt — so this both checks and
+    /// requests.
+    private static func screenCaptureAllowed() async -> Bool {
         do {
             _ = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             return true

@@ -12,6 +12,8 @@ import Foundation
 /// Not thread-safe. Each owner keeps its own instance on its own serial queue.
 final class RenderContext {
     let ciContext: CIContext
+    /// Made once rather than per frame.
+    private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
     private var pool: CVPixelBufferPool?
     private var poolSize: (width: Int, height: Int)?
@@ -76,7 +78,7 @@ final class RenderContext {
             image,
             to: output,
             bounds: CGRect(x: 0, y: 0, width: width, height: height),
-            colorSpace: CGColorSpaceCreateDeviceRGB()
+            colorSpace: colorSpace
         )
         return output
     }

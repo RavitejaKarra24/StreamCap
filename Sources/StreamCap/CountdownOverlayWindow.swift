@@ -65,9 +65,7 @@ final class CountdownOverlayController {
         countLabel.setAccessibilityValue("\(remaining) seconds")
 
         let selectedScreen = displayID.flatMap { id in
-            NSScreen.screens.first { screen in
-                (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
-            }
+            NSScreen.screens.first { $0.displayID == id }
         }
         let targetFrame = selectedScreen?.frame ?? NSScreen.main?.frame ?? .zero
         let origin = NSPoint(

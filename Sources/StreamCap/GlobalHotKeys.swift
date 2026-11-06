@@ -129,7 +129,6 @@ final class GlobalHotKeyCenter {
     private var handlers: [Action: () -> Void] = [:]
     private var hotKeyRefs: [Action: EventHotKeyRef] = [:]
     private var eventHandler: EventHandlerRef?
-    private(set) var isRegistered = false
     /// Which actions the OS actually gave us, so the UI can say which one is taken
     /// rather than hiding every hint the moment one fails.
     private(set) var activeBindings: [Action: HotKeyBinding] = [:]
@@ -185,7 +184,6 @@ final class GlobalHotKeyCenter {
                 NSLog("StreamCap: could not register hot key %@ (%d)", binding.displayName, status)
             }
         }
-        isRegistered = !hotKeyRefs.isEmpty
         return allRegistered
     }
 
@@ -200,7 +198,6 @@ final class GlobalHotKeyCenter {
             RemoveEventHandler(eventHandler)
             self.eventHandler = nil
         }
-        isRegistered = false
     }
 
     fileprivate func perform(id: UInt32) {

@@ -12,18 +12,28 @@ struct RecordingEntry: Identifiable, Hashable {
 
     var url: URL { id }
 
-    var sizeLabel: String {
+    // Formatters are costly to build and these labels are re-read on every panel
+    // render, so each is made once.
+    private static let sizeFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useGB, .useMB, .useKB]
         formatter.countStyle = .file
-        return formatter.string(fromByteCount: byteSize)
-    }
+        return formatter
+    }()
 
-    var dateLabel: String {
+    private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
-        return formatter.string(from: createdAt)
+        return formatter
+    }()
+
+    var sizeLabel: String {
+        Self.sizeFormatter.string(fromByteCount: byteSize)
+    }
+
+    var dateLabel: String {
+        Self.dateFormatter.string(from: createdAt)
     }
 
     var subtitle: String {

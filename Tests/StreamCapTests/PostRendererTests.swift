@@ -408,6 +408,29 @@ final class GIFExporterTests: XCTestCase {
         XCTAssertGreaterThan(frames, 1)
     }
 
+    func testFrameDelaysAddUpToTheClipLength() async throws {
+        // Slots with no new source frame are folded into the frame before them, so the
+        // delays — not the frame count — are what has to cover the clip.
+        let source = try makeFixture(seconds: 2)
+        let destination = directory.appendingPathComponent("timing.gif")
+        let frames = try await GIFExporter.export(
+            source: source,
+            destination: destination,
+            options: GIFExporter.Options(fps: 10, maxLongEdge: 120, maxDuration: 30)
+        )
+
+        let imageSource = try XCTUnwrap(CGImageSourceCreateWithURL(destination as CFURL, nil))
+        var total = 0.0
+        for index in 0..<frames {
+            let properties = try XCTUnwrap(
+                CGImageSourceCopyPropertiesAtIndex(imageSource, index, nil) as? [CFString: Any]
+            )
+            let gif = try XCTUnwrap(properties[kCGImagePropertyGIFDictionary] as? [CFString: Any])
+            total += try XCTUnwrap(gif[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+        }
+        XCTAssertEqual(total, 2, accuracy: 0.15)
+    }
+
     func testLoopsForever() async throws {
         let source = try makeFixture(seconds: 1)
         let destination = directory.appendingPathComponent("loop.gif")

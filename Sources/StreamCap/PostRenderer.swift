@@ -207,7 +207,8 @@ final class PostRenderer: @unchecked Sendable {
         // from one file, and reading one to the end before starting the other makes
         // it buffer the whole second track in memory — or stall outright.
         //
-        // Audio is passed through untouched apart from trimming; see `keepsAudio`.
+        // Audio is passed through untouched apart from trimming and the shift back to
+        // zero that goes with it; see `keepsAudio`.
         let failure = FailureBox()
         let group = DispatchGroup()
 
@@ -271,6 +272,9 @@ final class PostRenderer: @unchecked Sendable {
                 from: audioOutput,
                 on: DispatchQueue(label: "com.streamcap.postrender.audio"),
                 group: group,
+                // The video above is rebased to start at zero; the audio has to move
+                // by the same amount or a trimmed render plays out of sync.
+                shiftingEarlierBy: timeRange.start,
                 isCancelled: { [weak self] in self?.cancelled ?? true }
             )
         }
@@ -583,17 +587,21 @@ private extension AVAssetWriterInput {
     /// the caller reads the writer's status afterwards to tell the two apart. Every
     /// track of one reader must be drained concurrently like this: draining them one
     /// after another makes `AVAssetReader` buffer the waiting tracks, or stall.
+    ///
+    /// `offset` is subtracted from every timestamp. A reader limited to a time range
+    /// still reports times on the source's own timeline.
     func pump(
         from output: AVAssetReaderOutput,
         on queue: DispatchQueue,
         group: DispatchGroup,
+        shiftingEarlierBy offset: CMTime = .zero,
         isCancelled: @escaping () -> Bool = { false }
     ) {
         var finished = false
         requestMediaDataWhenReady(on: queue) { [self] in
             while !finished, isReadyForMoreMediaData {
                 guard !isCancelled(),
-                      let sample = output.copyNextSampleBuffer(),
+                      let sample = output.copyNextSampleBuffer()?.shifted(earlierBy: offset),
                       append(sample)
                 else {
                     finished = true
@@ -603,6 +611,29 @@ private extension AVAssetWriterInput {
                 }
             }
         }
+    }
+}
+
+private extension CMSampleBuffer {
+    /// A copy presented `offset` earlier, clamped so nothing lands before zero.
+    /// Returns `self` when there is nothing to shift, and `nil` if the copy fails.
+    func shifted(earlierBy offset: CMTime) -> CMSampleBuffer? {
+        guard offset > .zero else { return self }
+        var timing = CMSampleTimingInfo()
+        guard CMSampleBufferGetSampleTimingInfo(self, at: 0, timingInfoOut: &timing) == noErr else {
+            return nil
+        }
+        timing.presentationTimeStamp = max(.zero, timing.presentationTimeStamp - offset)
+        timing.decodeTimeStamp = .invalid
+        var copy: CMSampleBuffer?
+        let status = CMSampleBufferCreateCopyWithNewTiming(
+            allocator: kCFAllocatorDefault,
+            sampleBuffer: self,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleBufferOut: &copy
+        )
+        return status == noErr ? copy : nil
     }
 }
 

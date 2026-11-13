@@ -165,6 +165,34 @@ final class PostRendererTests: XCTestCase {
         XCTAssertEqual(output.duration, 1.0, accuracy: 0.2)
     }
 
+    func testTrimKeepsAudioInStepWithTheVideo() async throws {
+        // Audio read from the middle of a file still carries its original timestamps.
+        // Written as-is it starts late by the trim offset and runs past the video.
+        let source = try makeFixture(seconds: 3, withAudio: true)
+        let destination = directory.appendingPathComponent("trimmed-audio.mp4")
+
+        var settings = PolishSettings.disabled
+        settings.trimStart = 1
+        settings.trimEnd = 2
+
+        try await PostRenderer().render(
+            source: source,
+            destination: destination,
+            track: nil,
+            settings: settings,
+            codec: .h264,
+            progress: { _ in }
+        )
+
+        let asset = AVURLAsset(url: destination)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        let range = try await XCTUnwrap(audio.first).load(.timeRange)
+        XCTAssertEqual(range.start.seconds, 0, accuracy: 0.1)
+        XCTAssertEqual(range.duration.seconds, 1, accuracy: 0.2)
+        let duration = try await asset.load(.duration).seconds
+        XCTAssertEqual(duration, 1, accuracy: 0.2)
+    }
+
     func testSpeedShortensTheOutputProportionally() async throws {
         let source = try makeFixture(seconds: 2)
         let destination = directory.appendingPathComponent("fast.mp4")

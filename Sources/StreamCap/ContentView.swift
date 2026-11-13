@@ -4,6 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject private var app: AppState
     @State private var appeared = false
+    @State private var trimRequest: TrimRequest?
 
     var body: some View {
         ZStack {
@@ -41,6 +42,16 @@ struct ContentView: View {
             }
         }
         .frame(width: 460)
+        .sheet(item: $trimRequest) { request in
+            TrimSheet(
+                url: request.url,
+                polishAvailable: app.polishSettings.changesVideo,
+                onTrim: { range, applyingPolish in
+                    Task { await app.trim(request.url, to: range, applyingPolish: applyingPolish) }
+                }
+            )
+            .preferredColorScheme(.dark)
+        }
         .task {
             await app.bootstrap()
             withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
@@ -409,7 +420,7 @@ struct ContentView: View {
 
             Text(app.polishEnabled
                 ? "After you stop, StreamCap renders a second file with these effects. Your original recording is never changed."
-                : "Off — recordings are finished the moment you stop, with no render step.")
+                : "Off — recordings are finished the moment you stop. You can still polish any of them later from its ⋯ menu; switch this on to adjust the effects.")
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.45))
                 .fixedSize(horizontal: false, vertical: true)
@@ -494,7 +505,7 @@ struct ContentView: View {
                 }
 
                 Label(
-                    "Tracks your cursor and clicks while recording. Needs no extra permission — StreamCap never reads your keystrokes.",
+                    "Uses the pointer positions and clicks StreamCap notes with every recording. Needs no extra permission — StreamCap never reads your keystrokes.",
                     systemImage: "lock.shield"
                 )
                 .font(.system(size: 10))
@@ -502,23 +513,6 @@ struct ContentView: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
 
-            if let progress = app.renderProgress {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Polishing…")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.8))
-                        Spacer()
-                        Text("\(Int(progress * 100))%")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.5))
-                        Button("Cancel") { app.cancelPolishing() }
-                            .buttonStyle(GhostButtonStyle())
-                    }
-                    ProgressView(value: progress)
-                        .tint(.cyan)
-                }
-            }
         }
         .cardStyle()
         .disabled(configurationLocked)
@@ -651,6 +645,8 @@ struct ContentView: View {
             directory: app.outputDirectory,
             onError: { app.errorMessage = $0 },
             onDeleted: { app.forgetOutput($0) },
+            onTrim: { trimRequest = TrimRequest(url: $0) },
+            onPolish: { url in Task { await app.polish(url) } },
             onExportGIF: { url in Task { await app.exportGIF(from: url) } },
             onAddMusic: { url in Task { await app.addBackgroundMusic(to: url) } }
         )
@@ -770,6 +766,26 @@ struct ContentView: View {
                     Label("Paused", systemImage: "pause.circle.fill")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.orange)
+                }
+            }
+
+            if let progress = app.renderProgress {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(app.renderTitle)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.8))
+                        Spacer()
+                        Text("\(Int(progress * 100))%")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.5))
+                        if app.canCancelRender {
+                            Button("Cancel") { app.cancelPolishing() }
+                                .buttonStyle(GhostButtonStyle())
+                        }
+                    }
+                    ProgressView(value: progress)
+                        .tint(.cyan)
                 }
             }
 
@@ -1020,6 +1036,8 @@ private struct RecordingsCard: View {
     let directory: URL
     let onError: (String) -> Void
     let onDeleted: (URL) -> Void
+    let onTrim: (URL) -> Void
+    let onPolish: (URL) -> Void
     let onExportGIF: (URL) -> Void
     let onAddMusic: (URL) -> Void
 
@@ -1045,6 +1063,8 @@ private struct RecordingsCard: View {
                         entry: entry,
                         onOpen: { library.open(entry) },
                         onReveal: { library.reveal(entry) },
+                        onTrim: { onTrim(entry.url) },
+                        onPolish: { onPolish(entry.url) },
                         onExportGIF: { onExportGIF(entry.url) },
                         onAddMusic: { onAddMusic(entry.url) },
                         onDelete: {
@@ -1067,6 +1087,8 @@ private struct RecordingRow: View {
     let entry: RecordingEntry
     let onOpen: () -> Void
     let onReveal: () -> Void
+    let onTrim: () -> Void
+    let onPolish: () -> Void
     let onExportGIF: () -> Void
     let onAddMusic: () -> Void
     let onDelete: () -> Void
@@ -1102,6 +1124,9 @@ private struct RecordingRow: View {
                     .buttonStyle(GhostButtonStyle())
                 if isVideo {
                     Menu {
+                        Button("Trim…", action: onTrim)
+                        Button("Polish with current settings", action: onPolish)
+                        Divider()
                         Button("Export as GIF…", action: onExportGIF)
                         Button("Add background music…", action: onAddMusic)
                     } label: {
@@ -1110,7 +1135,7 @@ private struct RecordingRow: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .frame(width: 22)
-                    .help("More export options")
+                    .help("Trim, polish, and export")
                 }
                 Button {
                     onDelete()

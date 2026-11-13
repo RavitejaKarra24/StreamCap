@@ -83,16 +83,18 @@ Turn on **Cinematic polish** and StreamCap renders a *second* file after you sto
 - **Padding, background, rounded corners, and a drop shadow** — turn Padding up to reveal them.
 - **Speed** — 1×, 1.25×, 1.5×, or 2×.
 
-Your original recording is never touched. The polished copy is saved next to it as `..._polished.mp4`, so if you don't like the result you can change the settings and render again, or just delete it.
+Your original recording is never touched. The polished copy is saved next to it with `.polished.mp4` on the end, so if you don't like the result you can change the settings and render again, or just delete it.
 
-This is off by default on purpose: with it off, your file is finished the instant you stop, and StreamCap does no extra work at all.
+This is off by default on purpose: with it off, your file is finished the instant you stop. You have not lost the option, though — hover any recording, click **⋯**, and choose **Polish with current settings** whenever you like. The switch only decides whether that happens automatically.
 
-To do this, StreamCap notes where your pointer went and when you clicked, and saves that next to the recording as a small `.json` file. **It needs no extra permission and never reads your keystrokes** — macOS lets any app see mouse movement, while reading the keyboard requires an Accessibility grant StreamCap does not ask for and does not want.
+To make that possible, StreamCap notes where your pointer went and when you clicked during every recording, and saves that next to it as a small `.json` file. **It needs no extra permission and never reads your keystrokes** — macOS lets any app see mouse movement, while reading the keyboard requires an Accessibility grant StreamCap does not ask for and does not want.
 
 ## Other things you can do with a recording
 
 Hover a recording in the list and click **⋯**:
 
+- **Trim…** — cut the dead air off either end. Drag the two handles, press **Play selection** (or Space) to check what you are keeping, and save. You get a copy ending in `.trimmed.mp4`; the original stays as it is. Tick **Also apply the current Cinematic polish settings** to do both in one pass.
+- **Polish with current settings** — renders a polished copy of that recording, using whatever is set under Cinematic polish.
 - **Export as GIF** — small and short by design, for pasting into a README, an issue, or a chat where an MP4 would just show a play button.
 - **Add background music** — pick an audio file and StreamCap lays it under your narration, looped to fit and faded out at the end.
 
@@ -224,6 +226,7 @@ Sources/StreamCap/
   PostRenderer.swift            AVAssetReader → CoreImage → AVAssetWriter polish pass
   RenderContext.swift           Shared CIContext and pixel buffer pool
   GIFExporter.swift             Animated GIF export
+  TrimSheet.swift               Range picker for trimming a recording
   MusicMixer.swift              Background music via AVMutableComposition
 Tests/StreamCapTests/           Coordinate, zoom, audio, and render tests
   StatusItemController.swift    Menu bar item with live timer and controls
@@ -268,7 +271,7 @@ CI (`.github/workflows/ci.yml`) validates the assembled `.app` rather than only 
 - 1080p at 24 fps is the default profile; native resolution and 60 fps are available but substantially more expensive in CPU and power.
 - Window capture fixes the output size when recording starts. Resizing the window mid-recording letterboxes it rather than re-encoding at a new size, and the camera tile is positioned against the window's frame as it was at that moment.
 - The global shortcuts default to ⌃⌘R and ⌃⌘P and can be rebound in Options. If another app already owns a combination, StreamCap does not get it and says so rather than silently failing.
-- Cinematic polish renders a second file rather than editing in place, and there is **no timeline editor** — no scrubber, no trim handles, no per-clip cuts, no undo, no project format. `PostRenderer` implements trimming and speed; only speed is reachable from the UI, because trimming needs a range picker that does not exist yet.
+- Cinematic polish and trimming render a second file rather than editing in place, and there is **no timeline editor** — trimming keeps one continuous range, with no cuts in the middle, no undo, and no project format. A trim re-encodes the kept range rather than copying it, which is what lets the cut land on any frame instead of the nearest keyframe.
 - **Speeding up drops the audio track.** Pitch-corrected time stretching is not implemented, and chipmunked narration is worse than none.
 - Auto-zoom follows *clicks*, not attention. A recording where nobody clicks gets no zooms.
 - Cursor smoothing and cursor resizing are not implemented. Both need `showsCursor = false` plus drawn cursor sprites, which means bundling artwork and accepting that the wrong cursor will sometimes be drawn.

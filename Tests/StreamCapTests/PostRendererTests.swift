@@ -363,6 +363,22 @@ final class PostRendererTests: XCTestCase {
         XCTAssertEqual(loaded.duration, 3, accuracy: 0.0001)
     }
 
+    func testTrimmedSidecarIsRebasedToTheNewStart() throws {
+        // A plain trimmed copy is a shorter original; its track has to line up with
+        // its own first frame or a later polish zooms at the wrong moments.
+        let original = track(duration: 10, clickTimes: [1, 4, 6, 9])
+        let trimmed = original.trimmed(from: 3, to: 7)
+
+        XCTAssertEqual(trimmed.duration, 4, accuracy: 0.0001)
+        XCTAssertEqual(trimmed.clicks.map(\.t), [1, 3])
+        XCTAssertTrue(trimmed.samples.allSatisfy { $0.t >= 0 && $0.t <= 4 })
+        XCTAssertFalse(trimmed.samples.isEmpty)
+
+        let movie = directory.appendingPathComponent("recording.trimmed.mp4")
+        try trimmed.write(for: movie)
+        XCTAssertEqual(CursorTrackFile.load(for: movie)?.clicks.count, 2)
+    }
+
     func testSidecarFromAFutureVersionIsIgnored() throws {
         // Better to skip polish than to misread a track whose shape has changed.
         let movie = directory.appendingPathComponent("future.mp4")

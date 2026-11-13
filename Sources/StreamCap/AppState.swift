@@ -59,8 +59,10 @@ final class AppState: ObservableObject {
     @Published var polishPadding: Double = 0.05
     @Published var polishShadow = true
     @Published var polishSpeed: Double = 1
-    /// 0…1 while a render is running, `nil` otherwise.
+    /// 0…1 while a render or export is running, `nil` otherwise.
     @Published private(set) var renderProgress: Double?
+    /// What that job is, for the progress row: "Polishing…", "Building GIF…".
+    @Published private(set) var renderTitle = ""
 
     var polishSettings: PolishSettings {
         PolishSettings(
@@ -91,6 +93,7 @@ final class AppState: ObservableObject {
     private let regionSelection = RegionSelectionController()
     private let cursorTracker = CursorTracker()
     private var activeRenderer: PostRenderer?
+    private var gifExport: Task<Int, Error>?
     private let recorder = ScreenRecorder()
     private let preferences = Preferences()
     private lazy var preflightMicMonitor = PreflightMicMonitor(
@@ -980,10 +983,9 @@ final class AppState: ObservableObject {
             try await recorder.start(config: config)
             recordingState = .recording
             lastOutputURL = url
-            // Only sample the pointer when something will actually consume the track.
-            if polishEnabled {
-                cursorTracker.start(contentFrame: contentFrame)
-            }
+            // Tracked for every recording, so polish can be decided afterwards. It is
+            // sampled off the main thread and only stored when the pointer moves.
+            cursorTracker.start(contentFrame: contentFrame)
             startTimer()
             hideMainWindowIfRequested()
             let micLabel = recorder.activeMicName.isEmpty ? "mic" : recorder.activeMicName
@@ -1042,8 +1044,6 @@ final class AppState: ObservableObject {
         showMainWindowIfHidden()
         restartPreflightMicMonitoring()
         refreshDiskCapacity()
-        // Always finish the track, even when polish is off — the tracker may be
-        // running from a session that started before the toggle changed.
         let trackURL: URL?
         if let url {
             trackURL = cursorTracker.finish(movieURL: url)
@@ -1075,19 +1075,60 @@ final class AppState: ObservableObject {
     /// redone, and a render is always repeatable.
     func polish(_ source: URL) async {
         let settings = polishSettings
-        guard !settings.isNoOp else { return }
-        guard activeRenderer == nil else { return }
+        guard !settings.isNoOp else {
+            statusMessage = "Nothing to polish — switch on at least one effect under Cinematic polish."
+            return
+        }
+        await render(source, settings: settings, suffix: "polished", title: "Polishing…", done: "Polished")
+    }
+
+    /// Writes a copy cut down to `range` (seconds on the source's timeline), with the
+    /// current polish effects applied too when `applyingPolish` is set.
+    func trim(_ source: URL, to range: ClosedRange<Double>, applyingPolish: Bool) async {
+        var settings = applyingPolish ? polishSettings : .disabled
+        settings.trimStart = range.lowerBound
+        settings.trimEnd = range.upperBound
+        // A polished trim has its effects baked in. A plain one is a shorter original,
+        // so it gets a matching pointer track and can still be polished later.
+        let bakesEffects = settings.changesVideo
+        let destination = await render(
+            source,
+            settings: settings,
+            suffix: bakesEffects ? "trimmed.polished" : "trimmed",
+            title: "Trimming…",
+            done: "Trimmed"
+        )
+        if let destination, !bakesEffects, let track = CursorTrackFile.load(for: source) {
+            try? track.trimmed(from: range.lowerBound, to: range.upperBound).write(for: destination)
+        }
+    }
+
+    /// Runs one `PostRenderer` job and reports on it. Returns the new file, or `nil`
+    /// if nothing was written.
+    @discardableResult
+    private func render(
+        _ source: URL,
+        settings: PolishSettings,
+        suffix: String,
+        title: String,
+        done: String
+    ) async -> URL? {
+        guard renderProgress == nil else {
+            statusMessage = "Another export is still running."
+            return nil
+        }
 
         let destination = source
             .deletingPathExtension()
-            .appendingPathExtension("polished")
-            .appendingPathExtension("mp4")
+            .appendingPathExtension("\(suffix).mp4")
 
         let renderer = PostRenderer()
         activeRenderer = renderer
         renderProgress = 0
-        statusMessage = "Polishing \(source.lastPathComponent)…"
+        renderTitle = title
+        statusMessage = "\(title.dropLast()) \(source.lastPathComponent)…"
 
+        var result: URL?
         do {
             try await renderer.render(
                 source: source,
@@ -1095,28 +1136,48 @@ final class AppState: ObservableObject {
                 track: CursorTrackFile.load(for: source),
                 settings: settings,
                 codec: videoCodec,
-                progress: { [weak self] value in
-                    Task { @MainActor [weak self] in
-                        self?.renderProgress = value
-                    }
-                }
+                progress: progressSink()
             )
-            statusMessage = "Polished \(destination.lastPathComponent)"
+            statusMessage = "\(done) \(destination.lastPathComponent)"
             lastOutputURL = destination
+            result = destination
         } catch PostRenderer.RenderError.cancelled {
-            statusMessage = "Polishing cancelled. The original recording is untouched."
+            statusMessage = "Cancelled. The original recording is untouched."
         } catch {
             // The original is still on disk and still playable, so this is a warning.
-            errorMessage = "Could not polish the recording: \(error.localizedDescription). The original is unchanged."
+            errorMessage = "\(title.dropLast()) failed: \(error.localizedDescription). The original is unchanged."
         }
 
         activeRenderer = nil
         renderProgress = nil
         recordings.refresh(in: outputDirectory)
+        return result
     }
 
+    /// The music mix runs inside an export session with no cancel path wired up.
+    var canCancelRender: Bool { activeRenderer != nil || gifExport != nil }
+
+    /// Stops whichever render or GIF export is running.
     func cancelPolishing() {
         activeRenderer?.cancel()
+        gifExport?.cancel()
+    }
+
+    /// A progress callback for a render or export.
+    ///
+    /// The renderer reports once per frame from its own queue. Publishing each of
+    /// those would re-evaluate the control panel 24–60 times a second for a number
+    /// that is displayed as a whole percentage, so only about ten a second get through.
+    private func progressSink() -> @Sendable (Double) -> Void {
+        let throttle = ProgressThrottle()
+        return { [weak self] value in
+            guard throttle.shouldPublish(value) else { return }
+            Task { @MainActor [weak self] in
+                // A late update must not bring the progress row back after the job ended.
+                guard let self, self.renderProgress != nil else { return }
+                self.renderProgress = value
+            }
+        }
     }
 
     // MARK: - Extra exports
@@ -1127,22 +1188,25 @@ final class AppState: ObservableObject {
         guard renderProgress == nil else { return }
         let destination = source.deletingPathExtension().appendingPathExtension("gif")
         renderProgress = 0
+        renderTitle = "Building GIF…"
         statusMessage = "Building GIF…"
+        let progress = progressSink()
+        // Its own task so Cancel can reach it; detached so decoding stays off the
+        // main actor.
+        let export = Task.detached(priority: .userInitiated) {
+            try await GIFExporter.export(source: source, destination: destination, progress: progress)
+        }
+        gifExport = export
         do {
-            let frames = try await GIFExporter.export(
-                source: source,
-                destination: destination,
-                progress: { [weak self] value in
-                    Task { @MainActor [weak self] in
-                        self?.renderProgress = value
-                    }
-                }
-            )
+            let frames = try await export.value
             statusMessage = "Saved \(destination.lastPathComponent) (\(frames) frames)"
             lastOutputURL = destination
+        } catch GIFExporter.ExportError.cancelled {
+            statusMessage = "GIF export cancelled."
         } catch {
             errorMessage = "Could not build the GIF: \(error.localizedDescription)"
         }
+        gifExport = nil
         renderProgress = nil
         recordings.refresh(in: outputDirectory)
     }
@@ -1164,6 +1228,7 @@ final class AppState: ObservableObject {
             .appendingPathExtension("mp4")
 
         renderProgress = 0
+        renderTitle = "Adding music…"
         statusMessage = "Adding music…"
         do {
             try await MusicMixer.mix(video: source, music: music, destination: destination)
@@ -1520,4 +1585,19 @@ private extension DateFormatter {
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         return formatter
     }()
+}
+
+/// Lets at most one progress value through every tenth of a second, plus the last.
+private final class ProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastPublished: TimeInterval = 0
+
+    func shouldPublish(_ value: Double) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+        guard value >= 1 || now - lastPublished >= 0.1 else { return false }
+        lastPublished = now
+        return true
+    }
 }

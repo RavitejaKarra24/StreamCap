@@ -55,6 +55,30 @@ struct CursorTrackFile: Codable {
         else { return nil }
         return track
     }
+
+    func write(for movieURL: URL) throws {
+        try JSONEncoder().encode(self).write(to: Self.url(for: movieURL), options: .atomic)
+    }
+
+    /// The track for a copy of the recording cut down to `start…end`, with times
+    /// rebased so the copy's first frame is zero. Lets a trimmed copy be polished
+    /// later exactly like an original.
+    func trimmed(from start: Double, to end: Double) -> CursorTrackFile {
+        let lower = max(0, start)
+        let upper = min(end, duration)
+        return CursorTrackFile(
+            version: version,
+            contentWidth: contentWidth,
+            contentHeight: contentHeight,
+            duration: max(0, upper - lower),
+            samples: samples
+                .filter { $0.t >= lower && $0.t <= upper }
+                .map { Sample(t: $0.t - lower, x: $0.x, y: $0.y) },
+            clicks: clicks
+                .filter { $0.t >= lower && $0.t <= upper }
+                .map { Click(t: $0.t - lower, x: $0.x, y: $0.y, kind: $0.kind) }
+        )
+    }
 }
 
 /// Samples the pointer while recording.
@@ -113,7 +137,10 @@ final class CursorTracker {
         let captured = state.end()
         stop()
 
-        guard captured.samples.count > 1, captured.duration > 0.1 else { return nil }
+        // A pointer that never moved leaves a single sample, and that is still a track.
+        guard !captured.samples.isEmpty || !captured.clicks.isEmpty, captured.duration > 0.1 else {
+            return nil
+        }
 
         let file = CursorTrackFile(
             version: CursorTrackFile.currentVersion,
@@ -123,10 +150,9 @@ final class CursorTracker {
             samples: captured.samples,
             clicks: captured.clicks
         )
-        let url = CursorTrackFile.url(for: movieURL)
         do {
-            try JSONEncoder().encode(file).write(to: url, options: .atomic)
-            return url
+            try file.write(for: movieURL)
+            return CursorTrackFile.url(for: movieURL)
         } catch {
             NSLog("StreamCap: could not write cursor track: %@", error.localizedDescription)
             return nil
@@ -239,6 +265,10 @@ private final class CursorTrackState: @unchecked Sendable {
         defer { lock.unlock() }
         // Paused: the clock is frozen, so a sample here would pile onto one timestamp.
         guard isRunning, segmentStartedAt != nil, let point = normalize(location) else { return }
+        // The pointer sits still for most of a recording. A sample means "it moved
+        // here", so repeats add nothing but sidecar size — and the track is now
+        // written for every recording, not only polished ones.
+        if let last = samples.last, last.x == point.x, last.y == point.y { return }
         samples.append(CursorTrackFile.Sample(t: currentTime(), x: point.x, y: point.y))
     }
 

@@ -98,6 +98,8 @@ Hover a recording in the list and click **⋯**:
 - **Export as GIF** — small and short by design, for pasting into a README, an issue, or a chat where an MP4 would just show a play button.
 - **Add background music** — pick an audio file and StreamCap lays it under your narration, looped to fit and faded out at the end.
 
+Each recording shows a small thumbnail, and you can **drag one straight out of the list** into Slack, Mail, a browser upload box, or a Finder folder.
+
 ## Settings are remembered
 
 Everything you choose — mode, capture target, quality, codec, frame rate, countdown, audio levels, camera shape and size, the devices you picked, and where you dragged the camera tile — is saved and restored the next time you open StreamCap.

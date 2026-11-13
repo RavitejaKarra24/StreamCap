@@ -1,4 +1,5 @@
 import AppKit
+import QuickLookThumbnailing
 import SwiftUI
 
 struct ContentView: View {
@@ -1103,9 +1104,7 @@ private struct RecordingRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "film")
-                .foregroundStyle(.white.opacity(0.6))
-                .frame(width: 18)
+            RecordingThumbnail(entry: entry)
             VStack(alignment: .leading, spacing: 1) {
                 Text(entry.name)
                     .font(.system(size: 12, weight: .semibold))
@@ -1148,8 +1147,49 @@ private struct RecordingRow: View {
         }
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
+        // Drag the row into Slack, Mail, a browser upload field, or Finder.
+        .onDrag { NSItemProvider(contentsOf: entry.url) ?? NSItemProvider() }
+        .help("Drag into another app to share this file")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(entry.name), \(entry.subtitle)")
+    }
+}
+
+/// A small preview of the file, so recordings can be told apart without opening them.
+private struct RecordingThumbnail: View {
+    let entry: RecordingEntry
+
+    @State private var image: NSImage?
+
+    private static let size = CGSize(width: 44, height: 28)
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(Color.white.opacity(0.06))
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Image(systemName: "film")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+        }
+        .frame(width: Self.size.width, height: Self.size.height)
+        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        // Keyed on size as well as path: a re-render overwrites the same file name.
+        .task(id: "\(entry.url.path)|\(entry.byteSize)") {
+            let request = QLThumbnailGenerator.Request(
+                fileAt: entry.url,
+                size: Self.size,
+                scale: NSScreen.main?.backingScaleFactor ?? 2,
+                representationTypes: .thumbnail
+            )
+            // Quick Look generates off the main thread and keeps its own cache.
+            image = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).nsImage
+        }
     }
 }
 

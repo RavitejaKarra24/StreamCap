@@ -200,13 +200,16 @@ final class GlobalHotKeyCenter {
         }
     }
 
-    fileprivate func perform(id: UInt32) {
-        guard let action = Action(rawValue: id) else { return }
-        handlers[action]?()
+    fileprivate func perform(id: UInt32) -> Bool {
+        guard let action = Action(rawValue: id), let handler = handlers[action] else {
+            return false
+        }
+        handler()
+        return true
     }
 
     /// Four-character code identifying this app's hot keys to the Carbon event system.
-    private static let signature = OSType(0x5343_4150) // 'SCAP'
+    fileprivate nonisolated static let signature = OSType(0x5343_4150) // 'SCAP'
 }
 
 private func hotKeyEventCallback(
@@ -227,12 +230,15 @@ private func hotKeyEventCallback(
         &identifier
     )
     guard status == noErr else { return status }
+    guard identifier.signature == GlobalHotKeyCenter.signature else {
+        return OSStatus(eventNotHandledErr)
+    }
 
     let center = Unmanaged<GlobalHotKeyCenter>.fromOpaque(userData).takeUnretainedValue()
     let hotKeyID = identifier.id
     // Carbon delivers on the main thread, but hop explicitly so the isolation is checked.
-    MainActor.assumeIsolated {
+    let handled = MainActor.assumeIsolated {
         center.perform(id: hotKeyID)
     }
-    return noErr
+    return handled ? noErr : OSStatus(eventNotHandledErr)
 }

@@ -187,6 +187,10 @@ enum GIFExporter {
             candidate = (buffer, max(slot, 0))
             progress(min(1, time / duration))
         }
+        if reader.status == .failed {
+            try? FileManager.default.removeItem(at: destination)
+            throw ExportError.couldNotCreateFile
+        }
         reader.cancelReading()
         commitCandidate()
         if let last = held {

@@ -388,6 +388,124 @@ final class PostRendererTests: XCTestCase {
         try json.write(to: CursorTrackFile.url(for: movie), atomically: true, encoding: .utf8)
         XCTAssertNil(CursorTrackFile.load(for: movie))
     }
+
+    func testTrimAtSubFrameOffsetDoesNotFailOnDuplicateTimestamps() async throws {
+        // A trim point sitting < 1 ms before a source frame used to quantize both that
+        // frame and the spanning frame to 0/600, causing AVAssetWriter to fail.
+        let source = try makeFixture(seconds: 2, withAudio: true)
+        let destination = directory.appendingPathComponent("subframe-trim.mp4")
+
+        var settings = PolishSettings.disabled
+        settings.trimStart = (1.0 / 24.0) - 0.0005
+        settings.trimEnd = 1.5
+        settings.speed = 2
+
+        try await PostRenderer().render(
+            source: source,
+            destination: destination,
+            track: nil,
+            settings: settings,
+            codec: .h264,
+            progress: { _ in }
+        )
+
+        let asset = AVURLAsset(url: destination)
+        let duration = try await asset.load(.duration).seconds
+        XCTAssertGreaterThan(duration, 0.5)
+    }
+
+    func testClickHighlightDrawsHollowRingNotSolidSquare() async throws {
+        // Verify the ripple draws a ring: bright at the ring radius, dark at its center
+        // and dark at the corners just outside the radius (previously a solid white box).
+        let source = directory.appendingPathComponent("dark.mp4")
+        try writeDarkMovie(to: source, seconds: 1, width: 320, height: 320)
+        let destination = directory.appendingPathComponent("ripple.mp4")
+
+        var settings = PolishSettings.disabled
+        settings.clickHighlights = true
+        let clickTrack = CursorTrackFile(
+            version: CursorTrackFile.currentVersion,
+            contentWidth: 320,
+            contentHeight: 320,
+            duration: 1,
+            samples: [CursorTrackFile.Sample(t: 0, x: 0.5, y: 0.5)],
+            clicks: [CursorTrackFile.Click(t: 0.25, x: 0.5, y: 0.5, kind: .left)]
+        )
+
+        try await PostRenderer().render(
+            source: source,
+            destination: destination,
+            track: clickTrack,
+            settings: settings,
+            codec: .h264,
+            progress: { _ in }
+        )
+
+        // At t = 0.5 s (progress = 0.25 / 0.45 ≈ 0.556), radius ≈ 320 * 0.06 * smoothstep(0.556) ≈ 11.2 px.
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: destination))
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let frame = try await generator.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)).image
+        let centerLuma = sampleBrightness(in: frame, x: 160, y: 160)
+        let cornerLuma = sampleBrightness(in: frame, x: 160 + 11, y: 160 + 11) // r ≈ 15.6 > radius
+        let ringLuma = sampleBrightness(in: frame, x: 160 + 11, y: 160) // r = 11 ≈ radius
+
+        XCTAssertGreaterThan(ringLuma, centerLuma + 0.08, "ring should be brighter than hollow center")
+        XCTAssertGreaterThan(ringLuma, cornerLuma + 0.08, "ring should be brighter than outside corner")
+    }
+
+    private func writeDarkMovie(to url: URL, seconds: Double, width: Int, height: Int) throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ]
+        )
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+
+        let context = CIContext()
+        let black = CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(
+            to: CGRect(x: 0, y: 0, width: width, height: height)
+        )
+        let frameCount = Int(seconds * 24)
+        for index in 0..<frameCount {
+            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &buffer)
+            context.render(black, to: buffer!)
+            adaptor.append(buffer!, withPresentationTime: CMTime(value: Int64(index), timescale: 24))
+        }
+        input.markAsFinished()
+        let done = DispatchSemaphore(value: 0)
+        writer.finishWriting { done.signal() }
+        done.wait()
+    }
+
+    private func sampleBrightness(in image: CGImage, x: Int, y: Int) -> Double {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let context = CGContext(
+            data: &pixel,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.draw(image, in: CGRect(x: -x, y: -(image.height - 1 - y), width: image.width, height: image.height))
+        return (Double(pixel[0]) + Double(pixel[1]) + Double(pixel[2])) / (3 * 255)
+    }
 }
 
 /// GIF export. Small, short, and heavily decimated by design — a faithful GIF of a

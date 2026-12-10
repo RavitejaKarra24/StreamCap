@@ -104,6 +104,7 @@ final class AppState: ObservableObject {
         },
         onError: { [weak self] error in
             Task { @MainActor [weak self] in
+                self?.isPreflightMicRunning = false
                 self?.preflightMicError = error.localizedDescription
                 self?.telemetry.microphoneHealth = .unavailable
             }
@@ -113,6 +114,9 @@ final class AppState: ObservableObject {
     private var timer: Timer?
     private var meterTimer: Timer?
     private var countdownTask: Task<Void, Never>?
+    private var startTask: Task<Void, Never>?
+    private var stopTask: Task<Void, Never>?
+    private var activeRecordingURL: URL?
     private var activeSegmentStartedAt: TimeInterval?
     private var elapsedBeforeActiveSegment: TimeInterval = 0
     private var microphoneMonitorStartedAt: Date?
@@ -121,7 +125,8 @@ final class AppState: ObservableObject {
     private var lastSystemSampleAt: Date?
     private var lastMicrophoneSignalAt: Date?
     private var lastSystemSignalAt: Date?
-    private var lastMeterPublicationAt: Date?
+    private var lastMicrophoneMeterPublicationAt: Date?
+    private var lastSystemMeterPublicationAt: Date?
     private var microphoneSignalDetectedSinceStart = false
     private var microphoneClippingUntil: Date?
     private var systemClippingUntil: Date?
@@ -316,9 +321,10 @@ final class AppState: ObservableObject {
             }
         }
 
-        // Live gain updates while recording.
+        // Live gain updates while recording. DispatchQueue.main keeps firing during
+        // slider drags (RunLoop.main only runs in `.default` mode, not `.eventTracking`).
         Publishers.CombineLatest($systemGain, $micGain)
-            .debounce(for: .milliseconds(40), scheduler: RunLoop.main)
+            .debounce(for: .milliseconds(40), scheduler: DispatchQueue.main)
             .sink { [weak self] system, mic in
                 self?.recorder.updateGains(system: Float(system), mic: Float(mic))
             }
@@ -336,15 +342,19 @@ final class AppState: ObservableObject {
 
         // A pinned tile is measured against the recorded area, so it has to be
         // re-placed when the layout, the tile size, or the target itself changes.
+        // Deliver asynchronously so `@Published`'s `willSet` has finished updating `self.*`.
         Publishers.CombineLatest4($cameraLayout, $tileSize, $captureTargetKind, $cameraShape)
             .combineLatest(Publishers.CombineLatest3($selectedDisplayID, $selectedWindowID, $captureRegion))
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _ in
                 guard let self else { return }
                 self.overlay.applyLayout(self.cameraLayout, contentFrame: self.targetAppKitFrame)
             }
             .store(in: &cancellables)
 
+        // `bootstrap()` calls `handleModeChange(mode)` once permissions are refreshed.
         $mode
+            .dropFirst()
             .sink { [weak self] mode in
                 self?.handleModeChange(mode)
             }
@@ -543,7 +553,7 @@ final class AppState: ObservableObject {
         }
         await refreshDevices()
         refreshDiskCapacity()
-        recordings.refresh(in: outputDirectory)
+        recordings.refresh(in: outputDirectory, excluding: activeRecordingURL)
         handleModeChange(mode)
     }
 
@@ -551,7 +561,7 @@ final class AppState: ObservableObject {
         await permissions.refresh()
         await refreshDevices()
         refreshDiskCapacity()
-        recordings.refresh(in: outputDirectory)
+        recordings.refresh(in: outputDirectory, excluding: activeRecordingURL)
     }
 
     /// Picking a device the user did not ask for — because theirs is unplugged right
@@ -588,6 +598,11 @@ final class AppState: ObservableObject {
 
         cameraManager.refreshDevices(preferring: desiredCameraID)
         cameras = cameraManager.devices
+        if mode == .streaming, permissions.cameraGranted, selectedCamera != nil, !cameraManager.isRunning {
+            cameraManager.start()
+            overlay.sync()
+        }
+        overlay.applyLayout(cameraLayout, contentFrame: targetAppKitFrame)
 
         mics = MicCapture.availableInputs()
         selectedMicID = resolveSelection(
@@ -670,17 +685,19 @@ final class AppState: ObservableObject {
             overlay.hide()
             cameraManager.stop()
         case .streaming:
-            cameraManager.refreshDevices()
+            cameraManager.refreshDevices(preferring: desiredCameraID)
+            cameras = cameraManager.devices
             prepareOverlay()
             if permissions.cameraGranted {
                 cameraManager.start()
                 overlay.show()
             } else {
-                // Still place the tile shell; camera fills in once allowed.
-                overlay.show()
+                // Still place the tile shell without starting the camera yet; camera
+                // fills in once allowed.
+                overlay.show(startCamera: false)
                 Task { [weak self] in
                     await self?.permissions.request(.camera)
-                    guard let self, self.permissions.cameraGranted else { return }
+                    guard let self, self.mode == .streaming, self.permissions.cameraGranted else { return }
                     self.cameraManager.start()
                     self.overlay.show()
                 }
@@ -689,6 +706,14 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - Global shortcuts
+
+    func suspendGlobalHotKeys() {
+        GlobalHotKeyCenter.shared.unregister()
+    }
+
+    func resumeGlobalHotKeys() {
+        installGlobalHotKeys()
+    }
 
     private func installGlobalHotKeys() {
         GlobalHotKeyCenter.shared.register(bindings: hotKeyBindings) { [weak self] action in
@@ -731,9 +756,22 @@ final class AppState: ObservableObject {
     }
 
     func resetHotKey(for action: GlobalHotKeyCenter.Action) {
-        hotKeyBindings[action] = action.defaultBinding
+        let binding = action.defaultBinding
+        for (other, existing) in hotKeyBindings
+        where other != action && existing.keyCode == binding.keyCode
+            && existing.modifiers == binding.modifiers
+        {
+            errorMessage = "\(binding.displayName) is already used for \(other.title.lowercased())."
+            return
+        }
+        hotKeyBindings[action] = binding
         preferences.set(nil, for: preferenceKey(for: action))
         installGlobalHotKeys()
+        if activeHotKeys[action] == nil {
+            errorMessage = "Another app already owns \(binding.displayName). Pick a different combination."
+        } else {
+            errorMessage = nil
+        }
     }
 
     private func preferenceKey(for action: GlobalHotKeyCenter.Action) -> Preferences.Key {
@@ -786,6 +824,7 @@ final class AppState: ObservableObject {
     }
 
     private func beginRecording() {
+        guard !recordingState.isActive else { return }
         guard canStartRecording else {
             errorMessage = "Resolve the preflight checks before recording."
             return
@@ -797,7 +836,10 @@ final class AppState: ObservableObject {
         let seconds = countdownDuration.rawValue
         guard seconds > 0 else {
             recordingState = .starting
-            Task { await startRecording() }
+            startTask = Task { [weak self] in
+                guard let self else { return }
+                await self.startRecording()
+            }
             return
         }
 
@@ -821,7 +863,12 @@ final class AppState: ObservableObject {
             countdownOverlay.hide()
             countdownTask = nil
             recordingState = .starting
-            await startRecording()
+            let task = Task { [weak self] in
+                guard let self else { return }
+                await self.startRecording()
+            }
+            startTask = task
+            await task.value
         }
     }
 
@@ -839,7 +886,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func cancelCountdown() {
+    func cancelCountdown() {
         countdownTask?.cancel()
         countdownTask = nil
         countdownOverlay.hide()
@@ -849,10 +896,12 @@ final class AppState: ObservableObject {
     }
 
     func startRecording() async {
+        defer { startTask = nil }
         recordingState = .starting
         errorMessage = nil
         statusMessage = nil
         await permissions.refresh()
+        if Task.isCancelled { cancelRecordingStart(); return }
         refreshDiskCapacity()
 
         guard permissions.screenGranted else {
@@ -901,6 +950,7 @@ final class AppState: ObservableObject {
             // app's window is far worse than refusing to start.
             let intendedWindowID = selectedWindowID
             await refreshWindows()
+            if Task.isCancelled { cancelRecordingStart(); return }
             guard let window = windows.first(where: { $0.id == intendedWindowID }) else {
                 failRecordingStart("That window is no longer open. Pick another one.")
                 return
@@ -918,6 +968,7 @@ final class AppState: ObservableObject {
         if mode == .streaming {
             if !permissions.cameraGranted {
                 await permissions.request(.camera)
+                if Task.isCancelled { cancelRecordingStart(); return }
             }
             guard permissions.cameraGranted else {
                 failRecordingStart("Camera permission is required for Stream + Cam mode.")
@@ -932,10 +983,12 @@ final class AppState: ObservableObject {
             overlay.show()
             // Give the camera a moment to produce a first frame before recording.
             try? await Task.sleep(nanoseconds: 250_000_000)
+            if Task.isCancelled { cancelRecordingStart(); return }
         }
 
         await preflightMicMonitor.stopAndWait()
         isPreflightMicRunning = false
+        if Task.isCancelled { cancelRecordingStart(); return }
         resetAudioHealthTracking()
 
         let filename = "StreamCap_\(DateFormatter.recordingFilename.string(from: Date())).mp4"
@@ -979,6 +1032,7 @@ final class AppState: ObservableObject {
             } : nil
         )
 
+        activeRecordingURL = url
         do {
             try await recorder.start(config: config)
             recordingState = .recording
@@ -994,6 +1048,7 @@ final class AppState: ObservableObject {
                 ? "Recording… (screen only)"
                 : "Recording… (\(audioSources.joined(separator: " + ")))"
         } catch {
+            activeRecordingURL = nil
             recordingState = .failed(error.localizedDescription)
             errorMessage = error.localizedDescription
             stopTimer()
@@ -1001,7 +1056,16 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func cancelRecordingStart() {
+        activeRecordingURL = nil
+        countdownOverlay.hide()
+        recordingState = .idle
+        statusMessage = nil
+        restartPreflightMicMonitoring()
+    }
+
     private func failRecordingStart(_ message: String) {
+        activeRecordingURL = nil
         countdownOverlay.hide()
         recordingState = .failed(message)
         errorMessage = message
@@ -1017,26 +1081,63 @@ final class AppState: ObservableObject {
         if let recorderError = error as? ScreenRecorderError, recorderError.isRecoverable {
             return
         }
-        guard recordingState.isActive else { return }
+        guard recordingState == .recording || recordingState == .paused || recordingState == .starting else {
+            return
+        }
         Task { [weak self] in
             guard let self else { return }
-            self.recordingState = .failed(message)
-            self.stopTimer()
-            self.cursorTracker.stop()
-            _ = await self.recorder.stop()
-            self.showMainWindowIfHidden()
-            self.restartPreflightMicMonitoring()
-            self.recordings.refresh(in: self.outputDirectory)
+            if let startTask = self.startTask {
+                await startTask.value
+            }
+            guard self.recordingState == .recording || self.recordingState == .paused else {
+                self.recordingState = .failed(message)
+                return
+            }
+            await self.stopRecording(statusOverride: message, finalState: .failed(message))
         }
     }
 
-    func stopRecording(statusOverride: String? = nil) async {
-        guard recordingState != .stopping else { return }
+    /// Coordinates an orderly stop before app termination so `AVAssetWriter.finishWriting`
+    /// always flushes to disk before the process exits.
+    func prepareForTermination() async {
+        if let stopTask {
+            await stopTask.value
+            return
+        }
+        if case .countingDown = recordingState {
+            cancelCountdown()
+            return
+        }
+        if let startTask {
+            startTask.cancel()
+            await startTask.value
+        }
+        if recordingState.isCapturing {
+            await stopRecording(statusOverride: "Recording saved before quitting.")
+        }
+    }
+
+    func stopRecording(statusOverride: String? = nil, finalState: RecordingState = .idle) async {
+        if let stopTask {
+            await stopTask.value
+            return
+        }
+        guard recordingState.isCapturing else { return }
+        let task = Task { @MainActor in
+            await performStopRecording(statusOverride: statusOverride, finalState: finalState)
+        }
+        stopTask = task
+        await task.value
+        stopTask = nil
+    }
+
+    private func performStopRecording(statusOverride: String?, finalState: RecordingState) async {
         recordingState = .stopping
         statusMessage = "Finalizing…"
         let url = await recorder.stop()
+        activeRecordingURL = nil
         stopTimer()
-        recordingState = .idle
+        recordingState = finalState
         telemetry.systemAudioLevel = .silent
         telemetry.systemAudioHealth = .inactive
         mixedAudioClippingUntil = nil
@@ -1058,11 +1159,11 @@ final class AppState: ObservableObject {
         } else {
             statusMessage = statusOverride ?? "Recording stopped."
         }
-        recordings.refresh(in: outputDirectory)
+        recordings.refresh(in: outputDirectory, excluding: activeRecordingURL)
 
         // The recording is already safe on disk at this point. Polishing produces a
         // second file and can fail without costing anything.
-        if polishEnabled, let url, trackURL != nil, statusOverride == nil {
+        if finalState == .idle, polishEnabled, let url, trackURL != nil, statusOverride == nil {
             await polish(url)
         }
     }
@@ -1304,12 +1405,15 @@ final class AppState: ObservableObject {
         telemetry.elapsed = 0
         timer?.invalidate()
         // The displayed time has second precision; updating once per second avoids
-        // relaying out the dock four times as often for no visible benefit.
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        // relaying out the dock four times as often for no visible benefit. Use `.common`
+        // mode so the clock keeps ticking while menus or sliders are open.
+        let elapsedTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.updateElapsedTime()
             }
         }
+        timer = elapsedTimer
+        RunLoop.main.add(elapsedTimer, forMode: .common)
     }
 
     private func updateElapsedTime(
@@ -1362,7 +1466,7 @@ final class AppState: ObservableObject {
         microphoneMonitorStartedAt = Date()
         lastMicrophoneSampleAt = nil
         lastMicrophoneSignalAt = nil
-        lastMeterPublicationAt = nil
+        lastMicrophoneMeterPublicationAt = nil
         microphoneSignalDetectedSinceStart = false
         microphoneClippingUntil = nil
         preflightMicMonitor.start(deviceID: selectedMicID)
@@ -1377,7 +1481,8 @@ final class AppState: ObservableObject {
         lastSystemSampleAt = nil
         lastMicrophoneSignalAt = nil
         lastSystemSignalAt = nil
-        lastMeterPublicationAt = nil
+        lastMicrophoneMeterPublicationAt = nil
+        lastSystemMeterPublicationAt = nil
         microphoneSignalDetectedSinceStart = false
         mixedAudioClippingUntil = nil
         telemetry.mixedAudioIsClipping = false
@@ -1387,16 +1492,18 @@ final class AppState: ObservableObject {
 
     private func receiveAudioLevel(_ source: AudioMeterSource, sample: AudioLevelSample) {
         let now = Date()
-        let publishMeter = shouldPublishMeter(at: now)
         switch source {
         case .preflightMicrophone:
             guard capturesMicrophone, !recordingState.isCapturing else { return }
+            let publishMeter = shouldPublishMeter(last: &lastMicrophoneMeterPublicationAt, at: now)
             updateMicrophoneLevel(sample, at: now, publishMeter: publishMeter)
         case .microphone:
             guard recordingState == .recording else { return }
+            let publishMeter = shouldPublishMeter(last: &lastMicrophoneMeterPublicationAt, at: now)
             updateMicrophoneLevel(sample, at: now, publishMeter: publishMeter)
         case .system:
             guard recordingState == .recording else { return }
+            let publishMeter = shouldPublishMeter(last: &lastSystemMeterPublicationAt, at: now)
             let adjusted = sample.applying(gain: systemGain)
             if publishMeter {
                 setSystemAudioLevel(adjusted)
@@ -1466,11 +1573,11 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func shouldPublishMeter(at now: Date) -> Bool {
-        guard lastMeterPublicationAt.map({ now.timeIntervalSince($0) >= 0.25 }) ?? true else {
+    private func shouldPublishMeter(last: inout Date?, at now: Date) -> Bool {
+        guard last.map({ now.timeIntervalSince($0) >= 0.25 }) ?? true else {
             return false
         }
-        lastMeterPublicationAt = now
+        last = now
         return true
     }
 

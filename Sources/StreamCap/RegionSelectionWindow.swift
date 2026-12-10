@@ -66,8 +66,10 @@ final class RegionSelectionController {
             finish(with: nil)
             return
         }
-        // Key focus has to land somewhere for Escape and Return to work at all.
+        // Key focus has to land on the selection view for Escape and Return to work
+        // immediately, before the user clicks anywhere.
         keyPanel.makeKeyAndOrderFront(nil)
+        keyPanel.makeFirstResponder(keyPanel.selectionView)
     }
 
     /// A drag on one screen clears whatever was drawn on the others, so the overlay
@@ -127,6 +129,7 @@ final class RegionSelectionPanel: NSPanel {
         selectionView.frame = NSRect(origin: .zero, size: screen.frame.size)
         selectionView.autoresizingMask = [.width, .height]
         contentView = selectionView
+        initialFirstResponder = selectionView
 
         setFrame(screen.frame, display: true)
     }

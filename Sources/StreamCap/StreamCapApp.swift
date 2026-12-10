@@ -94,9 +94,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard appState.recordingState.isActive else {
             return .terminateNow
         }
+        if case .countingDown = appState.recordingState {
+            appState.cancelCountdown()
+            return .terminateNow
+        }
         isFinishingRecording = true
         Task { @MainActor in
-            await appState.stopRecording(statusOverride: "Recording saved before quitting.")
+            await appState.prepareForTermination()
             self.isFinishingRecording = false
             NSApp.reply(toApplicationShouldTerminate: true)
         }

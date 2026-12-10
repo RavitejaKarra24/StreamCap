@@ -49,10 +49,14 @@ final class CameraManager: NSObject, ObservableObject, @unchecked Sendable {
         } else if selectedDeviceID == nil || !mapped.contains(where: { $0.id == selectedDeviceID }) {
             selectedDeviceID = mapped.first?.id
         }
+        if selectedDeviceID != nil, errorMessage == "No camera available." {
+            errorMessage = nil
+        }
     }
 
     @MainActor
     func start() {
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
         guard let selectedDeviceID else {
             errorMessage = "No camera available."
             return
@@ -97,7 +101,13 @@ final class CameraManager: NSObject, ObservableObject, @unchecked Sendable {
                 let input = try AVCaptureDeviceInput(device: device)
                 guard self.session.canAddInput(input) else {
                     self.session.commitConfiguration()
-                    DispatchQueue.main.async { self.errorMessage = "Camera input rejected." }
+                    self.videoInput = nil
+                    self.isSessionRunning = false
+                    self.activeDeviceID = nil
+                    DispatchQueue.main.async {
+                        self.errorMessage = "Camera input rejected."
+                        self.isRunning = false
+                    }
                     return
                 }
                 self.session.addInput(input)
@@ -196,13 +206,21 @@ final class CameraManager: NSObject, ObservableObject, @unchecked Sendable {
         guard let best else { return }
         do {
             try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
             device.activeFormat = best
-            if device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.maxFrameRate >= 24 }) {
-                // PiP motion remains natural at 24 fps while using less camera/ISP power.
-                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 24)
-                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 24)
+            // Assigning a frame duration outside `[minFrameDuration, maxFrameDuration]`
+            // throws an uncaught ObjC `NSInvalidArgumentException` on cameras whose
+            // minimum frame rate is above 24 fps (e.g. fixed 30/60 fps UVC webcams).
+            let target = CMTime(value: 1, timescale: 24)
+            let supports24fps = device.activeFormat.videoSupportedFrameRateRanges.contains { range in
+                CMTimeCompare(range.minFrameDuration, target) <= 0
+                    && CMTimeCompare(target, range.maxFrameDuration) <= 0
             }
-            device.unlockForConfiguration()
+            if supports24fps {
+                // PiP motion remains natural at 24 fps while using less camera/ISP power.
+                device.activeVideoMinFrameDuration = target
+                device.activeVideoMaxFrameDuration = target
+            }
         } catch {
             NSLog("StreamCap: camera format configure failed \(error.localizedDescription)")
         }

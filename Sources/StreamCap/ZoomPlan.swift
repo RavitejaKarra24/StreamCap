@@ -63,7 +63,7 @@ struct ZoomPlan {
                 y: min(max(click.y, 0), 1)
             )
 
-            if var previous = segments.last, click.t - previous.end < mergeWindow || click.t < previous.end {
+            if var previous = segments.last, start < previous.end || click.t - previous.end < mergeWindow {
                 // Extend the running zoom and drift its focus toward the new click,
                 // rather than snapping out and back in — which reads as a glitch.
                 previous.end = max(previous.end, end)
@@ -88,7 +88,7 @@ struct ZoomPlan {
         // and out past its own midpoint (which would make the eased scale discontinuous).
         for index in segments.indices {
             let length = segments[index].end - segments[index].start
-            let maximumRamp = max(0.05, length / 2)
+            let maximumRamp = length / 2
             segments[index].rampIn = min(segments[index].rampIn, maximumRamp)
             segments[index].rampOut = min(segments[index].rampOut, maximumRamp)
         }

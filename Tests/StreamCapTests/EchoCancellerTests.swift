@@ -221,4 +221,65 @@ final class EchoCancellerTests: XCTestCase {
         }
         XCTAssertEqual(empty, [0])
     }
+
+    func testNoMidStreamZeroDropoutsOnMicOnlyChunkSize() throws {
+        // The mic-only path feeds 480-sample chunks; once the initial 1024-sample
+        // analysis latency has elapsed, a continuous tone must never contain a burst
+        // of spliced zero samples.
+        let canceller = try XCTUnwrap(EchoCanceller())
+        var output = sine(48_000, frequency: 440, amplitude: 0.5)
+        var offset = 0
+        while offset + 480 <= output.count {
+            output.withUnsafeMutableBufferPointer { buffer in
+                canceller.process(mic: buffer.baseAddress! + offset, count: 480)
+            }
+            offset += 480
+        }
+
+        // Past startup + COLA settle (2048 samples), a 440 Hz sine crosses zero only
+        // for isolated samples, never for 8 consecutive samples.
+        var consecutiveSilent = 0
+        for index in 2_048..<output.count {
+            if abs(output[index]) < 1e-6 {
+                consecutiveSilent += 1
+                XCTAssertLessThan(consecutiveSilent, 8, "zero dropout at sample \(index)")
+            } else {
+                consecutiveSilent = 0
+            }
+        }
+    }
+
+    func testStartupReferenceBacklogStillCancelsEcho() throws {
+        // Simulates reference audio arriving before the mic timer begins pulling chunks;
+        // stale backlog must be discarded rather than permanently lagging partition 0.
+        let canceller = try XCTUnwrap(EchoCanceller())
+        let reference = noise(144_000, amplitude: 0.5)
+        let mic = echo(of: reference, delay: 1_200, gain: 0.35)
+        var output = mic
+
+        let backlog = 3_500
+        reference.withUnsafeBufferPointer { buffer in
+            canceller.pushReference(buffer.baseAddress!, count: backlog)
+        }
+
+        var offset = 0
+        while offset < output.count {
+            let size = min(480, output.count - offset)
+            if offset + backlog < reference.count {
+                let refSize = min(size, reference.count - (offset + backlog))
+                reference.withUnsafeBufferPointer { buffer in
+                    canceller.pushReference(buffer.baseAddress! + offset + backlog, count: refSize)
+                }
+            }
+            output.withUnsafeMutableBufferPointer { buffer in
+                canceller.process(mic: buffer.baseAddress! + offset, count: size)
+            }
+            offset += size
+        }
+
+        let before = rms(mic[steadyState])
+        let after = rms(output[steadyState])
+        let reductionDB = 20 * log10(max(after, 1e-9) / max(before, 1e-9))
+        XCTAssertLessThan(reductionDB, -15, "only \(reductionDB) dB removed after startup backlog")
+    }
 }

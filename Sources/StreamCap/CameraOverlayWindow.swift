@@ -41,7 +41,7 @@ final class CameraOverlayController: ObservableObject {
         panel?.frame.origin
     }
 
-    func show() {
+    func show(startCamera: Bool = true) {
         guard let cameraManager else { return }
         if panel == nil {
             panel = CameraTilePanel()
@@ -53,7 +53,7 @@ final class CameraOverlayController: ObservableObject {
         applyChrome()
         panel?.orderFrontRegardless()
         isVisible = true
-        if !cameraManager.isRunning {
+        if startCamera, !cameraManager.isRunning {
             cameraManager.start()
         }
         panel?.bind(session: cameraManager.session)
@@ -119,6 +119,7 @@ final class CameraOverlayController: ObservableObject {
     func applyLayout(_ layout: CameraLayout, contentFrame: CGRect?) {
         self.layout = layout
         self.contentFrame = contentFrame
+        panel?.isDraggable = !layout.isPinned
         repositionIfPinned()
     }
 

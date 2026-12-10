@@ -165,8 +165,6 @@ final class NoiseSuppressor {
         for index in (fftSize - hop)..<fftSize {
             overlap[index] = 0
         }
-
-        framesProcessed += 1
     }
 
     private func updateNoiseEstimate() {
@@ -176,11 +174,16 @@ final class NoiseSuppressor {
         vDSP_sve(noiseMagnitude, 1, &noiseLevel, vDSP_Length(bins))
 
         if framesProcessed < warmupFrames {
+            // Skip digitally silent frames (e.g. muted mic or headset init) so the
+            // warmup window never finishes with a zero noise floor that locks out
+            // future updates permanently.
+            guard frameLevel > 1e-6 else { return }
             // Learn fast while warming up; everything here is assumed to be room tone.
             let alpha: Float = 0.85
             for index in 0..<bins {
                 noiseMagnitude[index] = alpha * noiseMagnitude[index] + (1 - alpha) * magnitude[index]
             }
+            framesProcessed += 1
             return
         }
 
@@ -241,6 +244,8 @@ final class NoiseSuppressor {
         // `vDSP_fft_zrip` scales the forward pass by 2 and leaves the inverse unscaled,
         // so a round trip comes back 2N times too loud.
         var scale = 1 / Float(2 * fftSize)
-        vDSP_vsmul(scratch, 1, &scale, &scratch, 1, vDSP_Length(fftSize))
+        scratch.withUnsafeMutableBufferPointer { buffer in
+            vDSP_vsmul(buffer.baseAddress!, 1, &scale, buffer.baseAddress!, 1, vDSP_Length(fftSize))
+        }
     }
 }

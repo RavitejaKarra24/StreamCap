@@ -190,6 +190,7 @@ final class EchoCanceller {
         micInput.reserveCapacity(fftSize * 2)
         referenceInput.reserveCapacity(fftSize * 4)
         output.reserveCapacity(fftSize * 2)
+        output.append(contentsOf: repeatElement(0, count: fftSize))
     }
 
     deinit {
@@ -213,6 +214,7 @@ final class EchoCanceller {
         micInput.removeAll(keepingCapacity: true)
         referenceInput.removeAll(keepingCapacity: true)
         output.removeAll(keepingCapacity: true)
+        output.append(contentsOf: repeatElement(0, count: fftSize))
         for index in 0..<fftSize { overlap[index] = 0 }
         smoothedGain.update(repeating: 1, count: bins)
         for buffer in [weightReal, weightImag, historyReal, historyImag] {
@@ -280,6 +282,12 @@ final class EchoCanceller {
         while micInput.count >= fftSize {
             processOneFrame()
             micInput.removeFirst(hop)
+        }
+
+        // If the reference feed ran ahead during startup or a timer hitch, drop the
+        // stale backlog so partition 0 stays aligned with real speaker-to-mic delays.
+        if referenceInput.count > micInput.count + fftSize {
+            referenceInput.removeFirst(referenceInput.count - (micInput.count + hop))
         }
 
         let ready = min(count, output.count)

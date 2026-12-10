@@ -6,6 +6,8 @@ struct ContentView: View {
     @EnvironmentObject private var app: AppState
     @State private var appeared = false
     @State private var trimRequest: TrimRequest?
+    @State private var armedHotKeyAction: GlobalHotKeyCenter.Action?
+    @State private var hotKeyMonitor: Any?
 
     var body: some View {
         ZStack {
@@ -52,6 +54,15 @@ struct ContentView: View {
                 }
             )
             .preferredColorScheme(.dark)
+        }
+        .onChange(of: configurationLocked) { _, locked in
+            if locked { disarmHotKeyCapture() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            disarmHotKeyCapture()
+        }
+        .onDisappear {
+            disarmHotKeyCapture()
         }
         .task {
             await app.bootstrap()
@@ -186,7 +197,10 @@ struct ContentView: View {
                         kind: kind,
                         granted: granted(kind),
                         onAllow: {
-                            Task { await app.permissions.request(kind) }
+                            Task {
+                                await app.permissions.request(kind)
+                                await app.refreshDevices()
+                            }
                         },
                         onSettings: {
                             app.permissions.openSystemSettings(for: kind)
@@ -598,8 +612,18 @@ struct ContentView: View {
                         title: action.title,
                         binding: app.hotKeyBindings[action] ?? action.defaultBinding,
                         isActive: app.activeHotKeys[action] != nil,
-                        onRecord: { app.setHotKey($0, for: action) },
-                        onReset: { app.resetHotKey(for: action) }
+                        isRecording: armedHotKeyAction == action,
+                        onToggleRecord: {
+                            if armedHotKeyAction == action {
+                                disarmHotKeyCapture()
+                            } else {
+                                armHotKeyCapture(for: action)
+                            }
+                        },
+                        onReset: {
+                            disarmHotKeyCapture()
+                            app.resetHotKey(for: action)
+                        }
                     )
                 }
                 Text("These work from any app and need no extra permission. A greyed shortcut is already owned by something else.")
@@ -845,6 +869,46 @@ struct ContentView: View {
         case .recording: return "record.circle.fill"
         case .paused: return "pause.circle.fill"
         case .idle, .failed: return "checkmark.circle.fill"
+        }
+    }
+
+    private func armHotKeyCapture(for action: GlobalHotKeyCenter.Action) {
+        let wasArmed = armedHotKeyAction != nil
+        if let monitor = hotKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            hotKeyMonitor = nil
+        }
+        armedHotKeyAction = action
+        // Unregister Carbon hotkeys while listening so pressing the other action's
+        // existing shortcut reaches this monitor instead of firing the action.
+        if !wasArmed {
+            app.suspendGlobalHotKeys()
+        }
+        hotKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+            // Escape backs out without changing anything.
+            if event.keyCode == 53 {
+                disarmHotKeyCapture()
+                return nil
+            }
+            if let candidate = HotKeyBinding.from(event: event) {
+                disarmHotKeyCapture(resume: false)
+                app.setHotKey(candidate, for: action)
+            }
+            // Swallow everything while armed, so a rejected combination (no ⌘ or ⌃)
+            // does not also type into whatever is behind this panel.
+            return nil
+        }
+    }
+
+    private func disarmHotKeyCapture(resume: Bool = true) {
+        let wasArmed = armedHotKeyAction != nil || hotKeyMonitor != nil
+        if let monitor = hotKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            hotKeyMonitor = nil
+        }
+        armedHotKeyAction = nil
+        if wasArmed, resume {
+            app.resumeGlobalHotKeys()
         }
     }
 
@@ -1350,11 +1414,9 @@ private struct HotKeyRow: View {
     let title: String
     let binding: HotKeyBinding
     let isActive: Bool
-    let onRecord: (HotKeyBinding) -> Void
+    let isRecording: Bool
+    let onToggleRecord: () -> Void
     let onReset: () -> Void
-
-    @State private var isRecording = false
-    @State private var monitor: Any?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1369,13 +1431,12 @@ private struct HotKeyRow: View {
                     .help("Another app already owns this combination.")
             }
             Button(isRecording ? "Press keys…" : binding.displayName) {
-                if isRecording { stopRecording() } else { startRecording() }
+                onToggleRecord()
             }
             .buttonStyle(GhostButtonStyle())
             .font(.system(size: 12, weight: .semibold, design: .rounded))
             .opacity(isActive || isRecording ? 1 : 0.5)
             Button {
-                stopRecording()
                 onReset()
             } label: {
                 Image(systemName: "arrow.uturn.backward")
@@ -1384,36 +1445,6 @@ private struct HotKeyRow: View {
             .buttonStyle(GhostButtonStyle())
             .help("Reset to the default shortcut")
         }
-        // A view torn down mid-capture would leave the monitor swallowing every
-        // keystroke in the app.
-        .onDisappear { stopRecording() }
-    }
-
-    private func startRecording() {
-        guard monitor == nil else { return }
-        isRecording = true
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
-            // Escape backs out without changing anything.
-            if event.keyCode == 53 {
-                stopRecording()
-                return nil
-            }
-            if let candidate = HotKeyBinding.from(event: event) {
-                stopRecording()
-                onRecord(candidate)
-            }
-            // Swallow everything while armed, so a rejected combination (no ⌘ or ⌃)
-            // does not also type into whatever is behind this panel.
-            return nil
-        }
-    }
-
-    private func stopRecording() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
-        isRecording = false
     }
 }
 

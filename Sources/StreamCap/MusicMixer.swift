@@ -41,6 +41,9 @@ enum MusicMixer {
 
         let composition = AVMutableComposition()
         let duration = try await videoAsset.load(.duration)
+        guard duration.isNumeric, duration > .zero else {
+            throw MixError.exportFailed("the video has no readable duration")
+        }
         let fullRange = CMTimeRange(start: .zero, duration: duration)
 
         // Video, copied through untouched.
@@ -126,8 +129,9 @@ enum MusicMixer {
         export.shouldOptimizeForNetworkUse = true
 
         await export.export()
-        if export.status == .failed {
-            throw MixError.exportFailed(export.error?.localizedDescription ?? "unknown")
+        guard export.status == .completed else {
+            try? FileManager.default.removeItem(at: destination)
+            throw MixError.exportFailed(export.error?.localizedDescription ?? "export did not complete")
         }
     }
 }

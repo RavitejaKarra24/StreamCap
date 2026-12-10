@@ -101,6 +101,8 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     private var resumeSourceCutoff: CMTime?
     private var mediaGeneration: UInt64 = 0
     private var firstSampleTime: CMTime?
+    private var lastVideoPTS: CMTime?
+    private var lastAudioEndTime: CMTime?
     private var systemGain: Float = 1
     private var micGain: Float = 1
     private var capturesSystemAudio = true
@@ -111,6 +113,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     /// the stall watchdog (`audioQueue`), so they get their own lock rather than
     /// riding on `syncQueue`, which the audio callbacks already enter.
     private let timerLock = NSLock()
+    private var timersEnabled = false
     private var micOnlyTimer: DispatchSourceTimer?
     private var audioStallWatchdog: DispatchSourceTimer?
 
@@ -193,6 +196,8 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             self.sessionStarted = false
             self.didReportWriterFailure = false
             self.firstSampleTime = nil
+            self.lastVideoPTS = nil
+            self.lastAudioEndTime = nil
             self.isPaused = false
             self.pauseStartedAtHostTime = nil
             self.accumulatedPauseDuration = .zero
@@ -200,22 +205,25 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             self.mediaGeneration &+= 1
             self.audioFramesWritten = 0
             self.audioSampleCount = 0
-            self.lastSystemLevelEmission = 0
-            self.lastMixClippingEmission = 0
             self.usesSyntheticAudioClock = false
             self.didReceiveSystemAudio = false
             self.syntheticClockOrigin = nil
+        }
+        stopAllTimers()
+        micRing.reset()
+        // Confined to `videoQueue` and `audioQueue`; update on those queues so any
+        // callback still draining from a previous stream never races on these fields.
+        videoQueue.sync {
             self.compositeCamera = config.compositeCamera
             self.cameraFrameProvider = config.cameraFrameProvider
             self.tileLayoutProvider = config.tileLayoutProvider
+            self.compositor.reset()
         }
-        stopMicOnlyTimer()
-        stopAudioStallWatchdog()
-        micRing.reset()
-        // Both of these document themselves as single-queue state; honour that rather
-        // than relying on `stopCapture()` having drained every handler.
-        videoQueue.sync { compositor.reset() }
-        audioQueue.sync { echoCanceller?.reset() }
+        audioQueue.sync {
+            self.lastSystemLevelEmission = 0
+            self.lastMixClippingEmission = 0
+            self.echoCanceller?.reset()
+        }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
 
@@ -344,6 +352,18 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         }
 
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
+        self.stream = stream
+        // Flip `isRecording` before `startCapture()` so the initial `.complete` frame
+        // ScreenCaptureKit delivers before the async continuation resumes isn't dropped
+        // (on a static screen no further `.complete` frames arrive until pixels change).
+        syncQueue.sync {
+            self.isRecording = true
+            self.mediaGeneration &+= 1
+        }
+        timerLock.withLock {
+            timersEnabled = true
+        }
+
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
             if capturesAudioTap {
@@ -351,21 +371,24 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             }
             try await stream.startCapture()
         } catch {
+            syncQueue.sync {
+                self.isRecording = false
+                self.mediaGeneration &+= 1
+            }
+            stopAllTimers()
+            self.stream = nil
             micCapture.stop()
             try? await stream.stopCapture()
             syncQueue.sync {
-                self.writer?.cancelWriting()
+                if self.writer?.status == .writing {
+                    self.writer?.cancelWriting()
+                }
                 if let outputURL = self.outputURL {
                     try? FileManager.default.removeItem(at: outputURL)
                 }
                 self.clearWriter()
             }
             throw error
-        }
-        self.stream = stream
-        syncQueue.sync {
-            self.isRecording = true
-            self.mediaGeneration &+= 1
         }
 
         // Mic-only clock when system audio isn't driving the writer.
@@ -457,8 +480,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             self.mediaGeneration &+= 1
         }
         micCapture.setPaused(false)
-        stopMicOnlyTimer()
-        stopAudioStallWatchdog()
+        stopAllTimers()
         let currentStream = stream
         stream = nil
         await stopMicrophone()
@@ -477,7 +499,15 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         }
 
         let plan: FinishPlan = syncQueue.sync {
-            guard finishWriter, let writer else {
+            guard let writer else {
+                clearWriter()
+                return .discard
+            }
+            guard finishWriter else {
+                if writer.status == .writing {
+                    writer.cancelWriting()
+                }
+                try? FileManager.default.removeItem(at: writer.outputURL)
                 clearWriter()
                 return .discard
             }
@@ -500,6 +530,13 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
                     clearWriter()
                     return .salvage(salvaged)
                 }
+                clearWriter()
+                return .discard
+            }
+
+            guard sessionStarted else {
+                writer.cancelWriting()
+                try? FileManager.default.removeItem(at: writer.outputURL)
                 clearWriter()
                 return .discard
             }
@@ -558,6 +595,9 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         audioInput = nil
         pixelAdaptor = nil
         sessionStarted = false
+        firstSampleTime = nil
+        lastVideoPTS = nil
+        lastAudioEndTime = nil
     }
 
     private func prepareWriter(
@@ -606,7 +646,9 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             didReceiveSystemAudio = true
             return (ticket, AudioRoute(
                 mixesSystemAudio: capturesSystemAudio,
-                cancelsEcho: cancelsEcho,
+                // In mic-only mode, wait until the session is open and the mic timer
+                // can consume frames before pushing reference audio into the canceller.
+                cancelsEcho: cancelsEcho && (capturesSystemAudio || sessionStarted),
                 usesSyntheticClock: usesSyntheticAudioClock
             ))
         }
@@ -676,7 +718,14 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
             else { return }
             self.startSessionIfNeeded(at: ticket.presentationTime)
             guard self.sessionStarted else { return }
-            if !adaptor.append(outputBuffer, withPresentationTime: ticket.presentationTime) {
+            if let lastVideoPTS = self.lastVideoPTS,
+               CMTimeCompare(ticket.presentationTime, lastVideoPTS) <= 0
+            {
+                return
+            }
+            if adaptor.append(outputBuffer, withPresentationTime: ticket.presentationTime) {
+                self.lastVideoPTS = ticket.presentationTime
+            } else {
                 self.reportWriterFailureIfNeeded(writer)
             }
         }
@@ -787,23 +836,19 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
 
     private func startMicOnlyTimer() {
         stopMicOnlyTimer()
+        timerLock.lock()
+        guard timersEnabled else {
+            timerLock.unlock()
+            return
+        }
         let timer = DispatchSource.makeTimerSource(queue: audioQueue)
         timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(10), leeway: .milliseconds(2))
         timer.setEventHandler { [weak self] in
             self?.writeMicOnlyChunk()
         }
-        // Publish only if the recording is still live: `stopInternal` may have run
-        // between the stall check and here, and a timer installed after that would tick
-        // forever. Read the flag before taking `timerLock` so the two are never nested.
-        let stillRecording = syncQueue.sync { isRecording }
-        guard stillRecording else {
-            timer.cancel()
-            return
-        }
-        timerLock.lock()
         micOnlyTimer = timer
-        timerLock.unlock()
         timer.resume()
+        timerLock.unlock()
     }
 
     private func stopMicOnlyTimer() {
@@ -812,6 +857,18 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         micOnlyTimer = nil
         timerLock.unlock()
         timer?.cancel()
+    }
+
+    private func stopAllTimers() {
+        timerLock.lock()
+        timersEnabled = false
+        let micTimer = micOnlyTimer
+        micOnlyTimer = nil
+        let watchdog = audioStallWatchdog
+        audioStallWatchdog = nil
+        timerLock.unlock()
+        micTimer?.cancel()
+        watchdog?.cancel()
     }
 
     /// Guards against the one failure that produces a completely silent recording:
@@ -825,15 +882,19 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
     /// trading a visible warning for a possible timestamp collision is a bad deal.
     private func startAudioStallWatchdog() {
         stopAudioStallWatchdog()
+        timerLock.lock()
+        guard timersEnabled else {
+            timerLock.unlock()
+            return
+        }
         let timer = DispatchSource.makeTimerSource(queue: audioQueue)
         timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(1), leeway: .milliseconds(250))
         timer.setEventHandler { [weak self] in
             self?.checkForAudioStall()
         }
-        timerLock.lock()
         audioStallWatchdog = timer
-        timerLock.unlock()
         timer.resume()
+        timerLock.unlock()
     }
 
     private func stopAudioStallWatchdog() {
@@ -852,9 +913,13 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
                 return false
             }
             usesSyntheticAudioClock = true
-            // No system buffer was ever written, so the session's own start time is the
-            // only thing on the audio timeline and is a safe anchor.
-            syntheticClockOrigin = firstSampleTime
+            // Anchor to the current recording timeline (not `firstSampleTime` from 2 s
+            // ago) so mic audio stays in sync with video across stop and pause/resume.
+            let nowRecordingTime = CMTimeSubtract(
+                CMClockGetTime(CMClockGetHostTimeClock()),
+                accumulatedPauseDuration
+            )
+            syntheticClockOrigin = firstSampleTime.map { CMTimeMaximum($0, nowRecordingTime) } ?? nowRecordingTime
             audioFramesWritten = 0
             return true
         }
@@ -862,6 +927,7 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
 
         NSLog("StreamCap: system audio never started — falling back to the microphone clock")
         stopAudioStallWatchdog()
+        micRing.reset()
         // Started even with no microphone: the timer then writes silence, and an audio
         // track with silence in it is a file that plays. A track with no samples at all
         // makes `finishWriting` fail and loses the recording.
@@ -931,8 +997,17 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
                 return
             }
 
+            let samplePTS = CMSampleBufferGetPresentationTimeStamp(sample)
+            if let lastAudioEndTime = self.lastAudioEndTime,
+               CMTimeCompare(samplePTS, lastAudioEndTime) < 0
+            {
+                return
+            }
+
             ok = input.append(sample)
             if ok {
+                let duration = CMTime(value: Int64(frames), timescale: CMTimeScale(AudioMix.sampleRate))
+                self.lastAudioEndTime = CMTimeAdd(samplePTS, duration)
                 self.audioSampleCount += Int64(frames)
                 if advancesSyntheticClock {
                     self.audioFramesWritten += Int64(frames)
@@ -995,39 +1070,41 @@ final class ScreenRecorder: NSObject, @unchecked Sendable {
         )
         guard status == noErr else { return false }
 
-        let buffers = UnsafeMutableAudioBufferListPointer(abl)
-        // Anything below that is not a recognised layout stays silent rather than noise.
-        out.update(repeating: 0, count: frameCount * outChannels)
+        withExtendedLifetime(blockBuffer) {
+            let buffers = UnsafeMutableAudioBufferListPointer(abl)
+            // Anything below that is not a recognised layout stays silent rather than noise.
+            out.update(repeating: 0, count: frameCount * outChannels)
 
-        if isNonInterleaved {
-            for ch in 0..<outChannels {
-                let srcCh = min(ch, max(channels - 1, 0), max(buffers.count - 1, 0))
-                guard let data = buffers[srcCh].mData else { continue }
-                if isFloat {
-                    let src = data.assumingMemoryBound(to: Float.self)
-                    for frame in 0..<frameCount {
-                        out[frame * outChannels + ch] = src[frame]
-                    }
-                } else if isSignedInt {
-                    let src = data.assumingMemoryBound(to: Int16.self)
-                    for frame in 0..<frameCount {
-                        out[frame * outChannels + ch] = Float(src[frame]) / Float(Int16.max)
+            if isNonInterleaved {
+                for ch in 0..<outChannels {
+                    let srcCh = min(ch, max(channels - 1, 0), max(buffers.count - 1, 0))
+                    guard let data = buffers[srcCh].mData else { continue }
+                    if isFloat {
+                        let src = data.assumingMemoryBound(to: Float.self)
+                        for frame in 0..<frameCount {
+                            out[frame * outChannels + ch] = src[frame]
+                        }
+                    } else if isSignedInt {
+                        let src = data.assumingMemoryBound(to: Int16.self)
+                        for frame in 0..<frameCount {
+                            out[frame * outChannels + ch] = Float(src[frame]) / Float(Int16.max)
+                        }
                     }
                 }
-            }
-        } else if let data = buffers.first?.mData {
-            let stride = max(channels, 1)
-            for ch in 0..<outChannels {
-                let srcCh = min(ch, max(channels - 1, 0))
-                if isFloat {
-                    let src = data.assumingMemoryBound(to: Float.self)
-                    for frame in 0..<frameCount {
-                        out[frame * outChannels + ch] = src[frame * stride + srcCh]
-                    }
-                } else if isSignedInt {
-                    let src = data.assumingMemoryBound(to: Int16.self)
-                    for frame in 0..<frameCount {
-                        out[frame * outChannels + ch] = Float(src[frame * stride + srcCh]) / Float(Int16.max)
+            } else if let data = buffers.first?.mData {
+                let stride = max(channels, 1)
+                for ch in 0..<outChannels {
+                    let srcCh = min(ch, max(channels - 1, 0))
+                    if isFloat {
+                        let src = data.assumingMemoryBound(to: Float.self)
+                        for frame in 0..<frameCount {
+                            out[frame * outChannels + ch] = src[frame * stride + srcCh]
+                        }
+                    } else if isSignedInt {
+                        let src = data.assumingMemoryBound(to: Int16.self)
+                        for frame in 0..<frameCount {
+                            out[frame * outChannels + ch] = Float(src[frame * stride + srcCh]) / Float(Int16.max)
+                        }
                     }
                 }
             }
@@ -1054,6 +1131,7 @@ extension ScreenRecorder: SCStreamOutput, SCStreamDelegate {
             self.isPaused = false
             self.mediaGeneration &+= 1
         }
+        stopAllTimers()
         Task { @MainActor in
             self.onError?(error)
         }

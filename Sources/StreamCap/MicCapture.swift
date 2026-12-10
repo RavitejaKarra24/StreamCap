@@ -169,15 +169,15 @@ final class MicCapture: NSObject, @unchecked Sendable {
         session.addOutput(audioOutput)
         session.commitConfiguration()
 
-        converter = nil
-        converterInFormat = nil
-        // Both the converter and the suppressor are sample-queue state; clearing the
-        // noise floor here stops one room's tone from leaking into the next recording.
+        // Converter, suppressor, and receive flag are sample-queue state; clear them
+        // inside `sampleQueue.sync` so no in-flight callback races on them.
         sampleQueue.sync {
+            converter = nil
+            converterInFormat = nil
+            didReceiveAudio = false
             isPaused = false
             noiseSuppressor?.reset()
         }
-        didReceiveAudio = false
         activeDeviceName = captureDevice.localizedName
         ring.reset()
 
@@ -218,16 +218,16 @@ final class MicCapture: NSObject, @unchecked Sendable {
         for input in session.inputs { session.removeInput(input) }
         for output in session.outputs { session.removeOutput(output) }
         session.commitConfiguration()
-        converter = nil
-        converterInFormat = nil
-        // Both the converter and the suppressor are sample-queue state; clearing the
-        // noise floor here stops one room's tone from leaking into the next recording.
+        // Converter, suppressor, and receive flag are sample-queue state; drain
+        // `sampleQueue` before clearing them so no in-flight callback races on them.
         sampleQueue.sync {
+            converter = nil
+            converterInFormat = nil
+            didReceiveAudio = false
             isPaused = false
             noiseSuppressor?.reset()
         }
         isRunning = false
-        didReceiveAudio = false
         activeDeviceName = ""
         ring.reset()
 
@@ -597,14 +597,16 @@ extension MicCapture {
         )
         guard status == noErr else { return nil }
 
-        let srcBuffers = UnsafeMutableAudioBufferListPointer(abl)
-        let dstBuffers = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
-        let count = min(srcBuffers.count, dstBuffers.count)
-        for i in 0..<count {
-            guard let src = srcBuffers[i].mData, let dst = dstBuffers[i].mData else { continue }
-            let bytes = min(Int(srcBuffers[i].mDataByteSize), Int(dstBuffers[i].mDataByteSize))
-            memcpy(dst, src, bytes)
-            dstBuffers[i].mDataByteSize = UInt32(bytes)
+        withExtendedLifetime(blockBuffer) {
+            let srcBuffers = UnsafeMutableAudioBufferListPointer(abl)
+            let dstBuffers = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
+            let count = min(srcBuffers.count, dstBuffers.count)
+            for i in 0..<count {
+                guard let src = srcBuffers[i].mData, let dst = dstBuffers[i].mData else { continue }
+                let bytes = min(Int(srcBuffers[i].mDataByteSize), Int(dstBuffers[i].mDataByteSize))
+                memcpy(dst, src, bytes)
+                dstBuffers[i].mDataByteSize = UInt32(bytes)
+            }
         }
         return pcm
     }
@@ -665,7 +667,7 @@ extension MicCapture {
         }
 
         switch chunks.count {
-        case 0: return linearResampleMono(input)
+        case 0: return error != nil ? linearResampleMono(input) : nil
         case 1: return chunks[0]
         default:
             return bufferFrom(chunks.flatMap { chunk in
@@ -689,33 +691,57 @@ extension MicCapture {
 
     private func linearResampleMono(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         let srcFrames = Int(input.frameLength)
-        guard srcFrames > 0 else { return nil }
-        var mono = [Float](repeating: 0, count: srcFrames)
+        let inRate = input.format.sampleRate
         let ch = Int(input.format.channelCount)
+        guard srcFrames > 0, inRate > 0, ch > 0 else { return nil }
+        var mono = [Float](repeating: 0, count: srcFrames)
+        let isInterleaved = input.format.isInterleaved
+        let bufferCount = Int(input.audioBufferList.pointee.mNumberBuffers)
 
         if let f = input.floatChannelData {
-            if ch <= 1 {
+            if ch == 1 {
                 mono.withUnsafeMutableBufferPointer { $0.baseAddress!.update(from: f[0], count: srcFrames) }
-            } else {
+            } else if isInterleaved {
+                let base = f[0]
+                let scale = 1 / Float(ch)
+                for i in 0..<srcFrames {
+                    var s: Float = 0
+                    for c in 0..<ch { s += base[i * ch + c] }
+                    mono[i] = s * scale
+                }
+            } else if bufferCount >= ch {
                 let scale = 1 / Float(ch)
                 for i in 0..<srcFrames {
                     var s: Float = 0
                     for c in 0..<ch { s += f[c][i] }
                     mono[i] = s * scale
                 }
+            } else {
+                return nil
             }
         } else if let i16 = input.int16ChannelData {
-            let scale = 1 / Float(Int16.max) / Float(max(ch, 1))
-            for i in 0..<srcFrames {
-                var s: Float = 0
-                for c in 0..<max(ch, 1) { s += Float(i16[c][i]) }
-                mono[i] = s * scale
+            if ch == 1 || isInterleaved {
+                let base = i16[0]
+                let scale = 1 / Float(Int16.max) / Float(ch)
+                for i in 0..<srcFrames {
+                    var s: Float = 0
+                    for c in 0..<ch { s += Float(base[i * ch + c]) }
+                    mono[i] = s * scale
+                }
+            } else if bufferCount >= ch {
+                let scale = 1 / Float(Int16.max) / Float(ch)
+                for i in 0..<srcFrames {
+                    var s: Float = 0
+                    for c in 0..<ch { s += Float(i16[c][i]) }
+                    mono[i] = s * scale
+                }
+            } else {
+                return nil
             }
         } else {
             return nil
         }
 
-        let inRate = input.format.sampleRate
         let outRate = Self.targetSampleRate
         let outFrames = max(Int(round(Double(srcFrames) * outRate / inRate)), 1)
         var out = [Float](repeating: 0, count: outFrames)

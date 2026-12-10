@@ -141,6 +141,41 @@ final class ZoomPlanTests: XCTestCase {
             previous = value
         }
     }
+
+    func testVeryShortSegmentRampsStayContinuous() {
+        let plan = ZoomPlan.build(
+            clicks: [CursorTrackFile.Click(t: 0.04, x: 0.5, y: 0.5, kind: .left)],
+            duration: 0.08,
+            scale: 2.0,
+            hold: 0.04,
+            ramp: 0.45
+        )
+        XCTAssertEqual(plan.segments.count, 1)
+        let seg = plan.segments[0]
+        XCTAssertLessThanOrEqual(seg.rampIn + seg.rampOut, seg.end - seg.start + 1e-9)
+        let mid = (seg.start + seg.end) / 2
+        let justBefore = plan.state(at: mid - 0.0005).scale
+        let justAfter = plan.state(at: mid + 0.0005).scale
+        XCTAssertEqual(justBefore, justAfter, accuracy: 0.02)
+    }
+
+    func testLargeRampDoesNotProduceOverlappingSegments() {
+        // When ramp > mergeWindow, clicks whose ramp-in overlaps the previous segment
+        // must merge instead of producing overlapping segments.
+        let plan = ZoomPlan.build(
+            clicks: [
+                CursorTrackFile.Click(t: 2.0, x: 0.3, y: 0.3, kind: .left),
+                CursorTrackFile.Click(t: 5.0, x: 0.7, y: 0.7, kind: .left),
+            ],
+            duration: 10,
+            scale: 1.6,
+            hold: 1.6,
+            ramp: 1.8
+        )
+        for pair in zip(plan.segments, plan.segments.dropFirst()) {
+            XCTAssertLessThanOrEqual(pair.0.end, pair.1.start)
+        }
+    }
 }
 
 final class PolishSettingsTests: XCTestCase {

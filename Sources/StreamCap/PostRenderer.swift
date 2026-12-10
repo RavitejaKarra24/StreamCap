@@ -34,11 +34,25 @@ final class PostRenderer: @unchecked Sendable {
     private let renderContext = RenderContext()
     private let cancelLock = NSLock()
     private var isCancelled = false
+    private var onCancel: (() -> Void)?
 
     func cancel() {
         cancelLock.lock()
         isCancelled = true
+        let handler = onCancel
+        onCancel = nil
         cancelLock.unlock()
+        handler?()
+    }
+
+    private func setCancelHandler(_ handler: (() -> Void)?) {
+        cancelLock.lock()
+        let alreadyCancelled = isCancelled
+        onCancel = alreadyCancelled ? nil : handler
+        cancelLock.unlock()
+        if alreadyCancelled {
+            handler?()
+        }
     }
 
     private var cancelled: Bool {
@@ -211,30 +225,76 @@ final class PostRenderer: @unchecked Sendable {
         // zero that goes with it; see `keepsAudio`.
         let failure = FailureBox()
         let group = DispatchGroup()
+        let videoQueue = DispatchQueue(label: "com.streamcap.postrender.video")
+        let audioQueue = DispatchQueue(label: "com.streamcap.postrender.audio")
 
         group.enter()
-        let pass = VideoPass(
-            reader: reader,
+        let videoPass = VideoPass(
             output: videoOutput,
             writer: writer,
             input: videoInput,
             adaptor: adaptor,
             effects: effects
         )
-        pass.input.requestMediaDataWhenReady(on: DispatchQueue(label: "com.streamcap.postrender.video")) { [self] in
-            func finish(_ error: Error? = nil) {
-                guard !pass.isFinished else { return }
-                pass.isFinished = true
-                if let error {
-                    failure.record(error)
-                    pass.reader.cancelReading()
-                }
-                pass.input.markAsFinished()
-                group.leave()
+        let audioPass: AudioPass? = if let audioInput, let audioOutput {
+            AudioPass(
+                output: audioOutput,
+                writer: writer,
+                input: audioInput,
+                offset: timeRange.start
+            )
+        } else {
+            nil
+        }
+        if audioPass != nil {
+            group.enter()
+        }
+
+        // Neither pass calls `reader.cancelReading()` while the other may still be
+        // calling `copyNextSampleBuffer()`; both just finish and leave `group`, and
+        // the caller cancels the reader once `group.wait()` returns.
+        @Sendable func finishAudio(_ error: Error? = nil) {
+            guard let audioPass, !audioPass.isFinished else { return }
+            audioPass.isFinished = true
+            if let error {
+                failure.record(error)
+                videoQueue.async { finishVideo() }
             }
-            while !pass.isFinished, pass.input.isReadyForMoreMediaData {
-                if cancelled { return finish(RenderError.cancelled) }
-                guard let sample = pass.output.copyNextSampleBuffer() else { return finish() }
+            audioPass.input.markAsFinished()
+            group.leave()
+        }
+
+        @Sendable func finishVideo(_ error: Error? = nil) {
+            guard !videoPass.isFinished else { return }
+            videoPass.isFinished = true
+            if let error {
+                failure.record(error)
+                if audioPass != nil {
+                    audioQueue.async { finishAudio() }
+                }
+            }
+            videoPass.input.markAsFinished()
+            group.leave()
+        }
+
+        defer { setCancelHandler(nil) }
+        setCancelHandler {
+            videoQueue.async { finishVideo(RenderError.cancelled) }
+            if audioPass != nil {
+                audioQueue.async { finishAudio(RenderError.cancelled) }
+            }
+        }
+
+        videoPass.input.requestMediaDataWhenReady(on: videoQueue) { [self] in
+            if cancelled { return finishVideo(RenderError.cancelled) }
+            if failure.error != nil { return finishVideo() }
+            if videoPass.writer.status != .writing {
+                return finishVideo(RenderError.writerFailed(videoPass.writer.error?.localizedDescription ?? "unknown"))
+            }
+            while !videoPass.isFinished, videoPass.input.isReadyForMoreMediaData {
+                if cancelled { return finishVideo(RenderError.cancelled) }
+                if failure.error != nil { return finishVideo() }
+                guard let sample = videoPass.output.copyNextSampleBuffer() else { return finishVideo() }
                 guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { continue }
 
                 // Presentation time is measured from the trim point, then divided by
@@ -243,11 +303,14 @@ final class PostRenderer: @unchecked Sendable {
                 // track was recorded against.
                 let sourceTime = CMSampleBufferGetPresentationTimeStamp(sample).seconds
                 let relativeTime = max(0, sourceTime - sourceStart)
-                let outputTime = CMTime(seconds: relativeTime / speed, preferredTimescale: 600)
+                let outputTime = CMTime(seconds: relativeTime / speed, preferredTimescale: 60_000)
+                if let last = videoPass.lastOutputTime, CMTimeCompare(outputTime, last) <= 0 {
+                    continue
+                }
 
                 let trackTime = relativeTime + sourceStart
                 let zoom = plan.state(at: trackTime)
-                let rendered = pass.effects.apply(
+                let rendered = videoPass.effects.apply(
                     to: pixelBuffer,
                     zoomScale: zoom.scale,
                     zoomFocus: zoom.focus,
@@ -256,9 +319,10 @@ final class PostRenderer: @unchecked Sendable {
                 )
                 // A failed append means the writer has failed; every later frame would
                 // fail too, so stop decoding instead of churning through the rest.
-                guard pass.adaptor.append(rendered, withPresentationTime: outputTime) else {
-                    return finish(RenderError.writerFailed(pass.writer.error?.localizedDescription ?? "unknown"))
+                guard videoPass.adaptor.append(rendered, withPresentationTime: outputTime) else {
+                    return finishVideo(RenderError.writerFailed(videoPass.writer.error?.localizedDescription ?? "unknown"))
                 }
+                videoPass.lastOutputTime = outputTime
 
                 if totalDuration > 0 {
                     progress(min(1, (relativeTime / speed) / totalDuration))
@@ -266,29 +330,48 @@ final class PostRenderer: @unchecked Sendable {
             }
         }
 
-        if let audioInput, let audioOutput {
-            group.enter()
-            audioInput.pump(
-                from: audioOutput,
-                on: DispatchQueue(label: "com.streamcap.postrender.audio"),
-                group: group,
-                // The video above is rebased to start at zero; the audio has to move
-                // by the same amount or a trimmed render plays out of sync.
-                shiftingEarlierBy: timeRange.start,
-                isCancelled: { [weak self] in self?.cancelled ?? true }
-            )
+        if let audioPass {
+            audioPass.input.requestMediaDataWhenReady(on: audioQueue) { [self] in
+                if cancelled { return finishAudio(RenderError.cancelled) }
+                if failure.error != nil { return finishAudio() }
+                if audioPass.writer.status != .writing {
+                    return finishAudio(RenderError.writerFailed(audioPass.writer.error?.localizedDescription ?? "unknown"))
+                }
+                while !audioPass.isFinished, audioPass.input.isReadyForMoreMediaData {
+                    if cancelled { return finishAudio(RenderError.cancelled) }
+                    if failure.error != nil { return finishAudio() }
+                    guard let rawSample = audioPass.output.copyNextSampleBuffer() else { return finishAudio() }
+                    guard let sample = rawSample.shifted(earlierBy: audioPass.offset) else {
+                        return finishAudio(RenderError.readerFailed("Could not adjust audio sample timing."))
+                    }
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                    if let last = audioPass.lastOutputTime, CMTimeCompare(pts, last) <= 0 {
+                        continue
+                    }
+                    guard audioPass.input.append(sample) else {
+                        return finishAudio(RenderError.writerFailed(audioPass.writer.error?.localizedDescription ?? "unknown"))
+                    }
+                    audioPass.lastOutputTime = pts
+                }
+            }
         }
 
         await group.wait()
 
-        if cancelled || failure.error != nil {
+        let readerFailedError: Error? = reader.status == .failed
+            ? RenderError.readerFailed(reader.error?.localizedDescription ?? "unknown")
+            : nil
+
+        if cancelled || failure.error != nil || readerFailedError != nil {
+            reader.cancelReading()
             writer.cancelWriting()
             try? FileManager.default.removeItem(at: destination)
-            throw cancelled ? RenderError.cancelled : failure.error!
+            throw cancelled ? RenderError.cancelled : (failure.error ?? readerFailedError!)
         }
 
         await writer.finishWriting()
-        if writer.status == .failed {
+        guard writer.status == .completed else {
+            try? FileManager.default.removeItem(at: destination)
             throw RenderError.writerFailed(writer.error?.localizedDescription ?? "unknown")
         }
         progress(1)
@@ -417,8 +500,8 @@ private final class FrameEffects {
             // Normalised coordinates are top-left origin; CIImage is bottom-left.
             y: (1 - CGFloat(y)) * CGFloat(height)
         )
-        // A radial gradient from transparent to white and back gives a ring rather
-        // than a filled blob, which reads as a ripple.
+        // Intersect an inner-to-outer ramp with an outer cutoff mask so the result
+        // is a clean hollow ring (transparent both inside the hole and outside the radius).
         let ring = CIFilter(name: "CIRadialGradient", parameters: [
             "inputCenter": center,
             "inputRadius0": max(radius - maximumRadius * 0.18, 0),
@@ -427,17 +510,17 @@ private final class FrameEffects {
             "inputColor1": CIColor(red: 1, green: 1, blue: 1, alpha: alpha),
         ])?.outputImage
 
-        let inner = CIFilter(name: "CIRadialGradient", parameters: [
+        let outerMask = CIFilter(name: "CIRadialGradient", parameters: [
             "inputCenter": center,
             "inputRadius0": radius,
             "inputRadius1": radius + 1,
-            "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: alpha),
+            "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 1),
             "inputColor1": CIColor(red: 1, green: 1, blue: 1, alpha: 0),
         ])?.outputImage
 
-        guard let ring, let inner else { return nil }
-        return inner
-            .applyingFilter("CISourceOverCompositing", parameters: [kCIInputBackgroundImageKey: ring])
+        guard let ring, let outerMask else { return nil }
+        return ring
+            .applyingFilter("CISourceInCompositing", parameters: [kCIInputBackgroundImageKey: outerMask])
             .cropped(to: CGRect(
                 x: center.x - radius - 2,
                 y: center.y - radius - 2,
@@ -536,28 +619,48 @@ private final class FrameEffects {
 /// starts they are touched only from its serial queue, and the caller waits for it
 /// to finish before using the reader or writer again.
 private final class VideoPass: @unchecked Sendable {
-    let reader: AVAssetReader
     let output: AVAssetReaderTrackOutput
     let writer: AVAssetWriter
     let input: AVAssetWriterInput
     let adaptor: AVAssetWriterInputPixelBufferAdaptor
     let effects: FrameEffects
+    var lastOutputTime: CMTime?
     var isFinished = false
 
     init(
-        reader: AVAssetReader,
         output: AVAssetReaderTrackOutput,
         writer: AVAssetWriter,
         input: AVAssetWriterInput,
         adaptor: AVAssetWriterInputPixelBufferAdaptor,
         effects: FrameEffects
     ) {
-        self.reader = reader
         self.output = output
         self.writer = writer
         self.input = input
         self.adaptor = adaptor
         self.effects = effects
+    }
+}
+
+/// The objects the audio pass drives on its serial queue.
+private final class AudioPass: @unchecked Sendable {
+    let output: AVAssetReaderTrackOutput
+    let writer: AVAssetWriter
+    let input: AVAssetWriterInput
+    let offset: CMTime
+    var lastOutputTime: CMTime?
+    var isFinished = false
+
+    init(
+        output: AVAssetReaderTrackOutput,
+        writer: AVAssetWriter,
+        input: AVAssetWriterInput,
+        offset: CMTime
+    ) {
+        self.output = output
+        self.writer = writer
+        self.input = input
+        self.offset = offset
     }
 }
 
@@ -576,41 +679,6 @@ private final class FailureBox: @unchecked Sendable {
         lock.lock()
         if stored == nil { stored = error }
         lock.unlock()
-    }
-}
-
-private extension AVAssetWriterInput {
-    /// Copies every sample from `output` into this input on `queue`, then marks the
-    /// input finished and leaves `group`. Enter `group` before calling.
-    ///
-    /// Stops early, without error, once `isCancelled` returns true or an append fails;
-    /// the caller reads the writer's status afterwards to tell the two apart. Every
-    /// track of one reader must be drained concurrently like this: draining them one
-    /// after another makes `AVAssetReader` buffer the waiting tracks, or stall.
-    ///
-    /// `offset` is subtracted from every timestamp. A reader limited to a time range
-    /// still reports times on the source's own timeline.
-    func pump(
-        from output: AVAssetReaderOutput,
-        on queue: DispatchQueue,
-        group: DispatchGroup,
-        shiftingEarlierBy offset: CMTime = .zero,
-        isCancelled: @escaping () -> Bool = { false }
-    ) {
-        var finished = false
-        requestMediaDataWhenReady(on: queue) { [self] in
-            while !finished, isReadyForMoreMediaData {
-                guard !isCancelled(),
-                      let sample = output.copyNextSampleBuffer()?.shifted(earlierBy: offset),
-                      append(sample)
-                else {
-                    finished = true
-                    markAsFinished()
-                    group.leave()
-                    return
-                }
-            }
-        }
     }
 }
 

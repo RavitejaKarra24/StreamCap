@@ -54,7 +54,7 @@ final class RecordingLibrary: ObservableObject {
     private let maximumEntries = 12
     private var durationTask: Task<Void, Never>?
 
-    func refresh(in directory: URL) {
+    func refresh(in directory: URL, excluding excludedURL: URL? = nil) {
         isLoading = true
         let contents = (try? FileManager.default.contentsOfDirectory(
             at: directory,
@@ -62,17 +62,24 @@ final class RecordingLibrary: ObservableObject {
             options: [.skipsHiddenFiles]
         )) ?? []
 
+        let excludedPath = excludedURL?.standardizedFileURL.path
         let found = contents
             // GIF exports belong in the list; the cursor-track `.json` sidecars do not.
-            .filter { ["mp4", "gif"].contains($0.pathExtension.lowercased()) }
+            .filter { url in
+                guard ["mp4", "gif"].contains(url.pathExtension.lowercased()) else { return false }
+                if let excludedPath, url.standardizedFileURL.path == excludedPath { return false }
+                return true
+            }
             .compactMap { url -> RecordingEntry? in
                 let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                let createdAt = values?.contentModificationDate ?? .distantPast
+                let byteSize = Int64(values?.fileSize ?? 0)
                 return RecordingEntry(
                     id: url,
                     name: url.lastPathComponent,
-                    createdAt: values?.contentModificationDate ?? .distantPast,
-                    byteSize: Int64(values?.fileSize ?? 0),
-                    duration: existingDuration(for: url)
+                    createdAt: createdAt,
+                    byteSize: byteSize,
+                    duration: existingDuration(for: url, modifiedAt: createdAt, byteSize: byteSize)
                 )
             }
             .sorted { $0.createdAt > $1.createdAt }
@@ -97,8 +104,12 @@ final class RecordingLibrary: ObservableObject {
         entries.removeAll { $0.id == entry.id }
     }
 
-    private func existingDuration(for url: URL) -> TimeInterval? {
-        entries.first(where: { $0.id == url })?.duration
+    private func existingDuration(for url: URL, modifiedAt: Date, byteSize: Int64) -> TimeInterval? {
+        guard let existing = entries.first(where: { $0.id == url }),
+              existing.createdAt == modifiedAt,
+              existing.byteSize == byteSize
+        else { return nil }
+        return existing.duration
     }
 
     private func loadMissingDurations() {

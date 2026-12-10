@@ -160,4 +160,20 @@ final class NoiseSuppressorTests: XCTestCase {
         }
         XCTAssertTrue(output.isEmpty)
     }
+
+    func testSilentStartupDoesNotLockOutNoiseSuppression() throws {
+        // Half a second of digital zeros (muted mic / Bluetooth init) followed by room
+        // noise must still learn the noise floor once non-silent audio begins.
+        var generator = Noise()
+        let silence = [Float](repeating: 0, count: 24_000)
+        let roomNoise = (0..<96_000).map { _ in generator.next() * 0.05 }
+        let input = silence + roomNoise
+        let output = try process(input)
+        XCTAssertGreaterThan(output.count, 110_000)
+
+        let inputLevel = rms(input[84_000..<110_000])
+        let outputLevel = rms(output[84_000..<110_000])
+        let reductionDB = 20 * log10(max(outputLevel, 1e-9) / max(inputLevel, 1e-9))
+        XCTAssertLessThan(reductionDB, -10, "silent startup locked out suppression (\(reductionDB) dB)")
+    }
 }

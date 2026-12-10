@@ -137,7 +137,10 @@ private final class TrimPlayback: ObservableObject {
     @Published private(set) var loadError: String?
 
     private var observer: Any?
+    private var endObserver: NSObjectProtocol?
     private var stopTime: Double = .infinity
+    private var seekGeneration: UInt64 = 0
+    private var isStopped = false
 
     func load(_ url: URL) async {
         let asset = AVURLAsset(url: url)
@@ -145,15 +148,29 @@ private final class TrimPlayback: ObservableObject {
             loadError = "This recording could not be opened."
             return
         }
-        player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+        guard !Task.isCancelled, !isStopped else { return }
+        let item = AVPlayerItem(asset: asset)
+        player.replaceCurrentItem(with: item)
         duration = loaded.seconds
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.pause()
+            }
+        }
 
         let interval = CMTime(value: 1, timescale: 30)
         observer = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.currentTime = time.seconds
-                if self.isPlaying, time.seconds >= self.stopTime {
+                let seconds = time.seconds
+                guard seconds.isFinite else { return }
+                self.currentTime = seconds
+                if self.isPlaying, self.player.rate > 0, seconds >= self.stopTime {
                     self.pause()
                 }
             }
@@ -176,21 +193,41 @@ private final class TrimPlayback: ObservableObject {
         // Resume where the playhead is if that is inside the selection; otherwise a
         // second press would replay nothing.
         let resume = currentTime >= start && currentTime < end - 0.1 ? currentTime : start
-        player.seek(to: CMTime(seconds: resume, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-        player.play()
+        seekGeneration &+= 1
+        let generation = seekGeneration
         isPlaying = true
+        // Wait for the exact seek to land before starting playback so the periodic
+        // observer does not see the pre-seek timestamp (`>= stopTime`) and auto-pause.
+        player.seek(
+            to: CMTime(seconds: resume, preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        ) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self, finished, self.seekGeneration == generation, self.isPlaying, !self.isStopped else {
+                    return
+                }
+                self.player.play()
+            }
+        }
     }
 
     func stop() {
+        isStopped = true
         pause()
         if let observer {
             player.removeTimeObserver(observer)
         }
         observer = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = nil
         player.replaceCurrentItem(with: nil)
     }
 
     private func pause() {
+        seekGeneration &+= 1
         player.pause()
         isPlaying = false
     }
@@ -285,10 +322,10 @@ private struct TrimRangeSlider: View {
                 let x = value.location.x - handleWidth
                 let time = Double(min(max(x / track, 0), 1)) * duration
                 if leading {
-                    start = min(time, end - minimumLength)
+                    start = max(0, min(time, end - minimumLength))
                     onScrub(start)
                 } else {
-                    end = max(time, start + minimumLength)
+                    end = min(duration, max(time, start + minimumLength))
                     onScrub(end)
                 }
             }
